@@ -1,36 +1,51 @@
 #include "Forms/TESObjectCELL.h"
+#include <Interface/Menus/ContainerMenuRefresh.h>
+#include <Helpers/GameScreens.h>
 #include <Helpers/Throttle.h>
 #include <Helpers/PerfScope.h>
 #include <Copies/CopyRegistry.h>
+#include <Copies/NpcHitDiag.h>
 #include <Copies/Takeover.h>
+#include <Copies/HeldElsewhere.h>
+#include <Copies/QuestTwins.h>
 #include <Copies/PlayerLook.h>
 #include "Forms/TESWorldSpace.h"
 #include "Services/PapyrusService.h"
 #include <Services/PartyService.h>
+#include <Services/Generic/ServerInventory.h>
 
+#include <Services/ActorValueService.h>
 #include <Services/CharacterService.h>
+#include <Services/WeaponDrawRules.h>
+#include <Audit/FightAudit.h>
+#include <Audit/SpeechAudit.h>
 #include <Services/CombatService.h>
 #include <Services/QuestService.h>
 #include <Services/TransportService.h>
 #include <Services/InventoryService.h>
 #include <Services/DiscoveryService.h>
 #include <Copies/RecentDeletes.h>
-#include <Copies/RecentModelChanges.h>
 #include <Copies/SceneLines.h>
 #include <Copies/FrameStartSwitchOff.h>
+#include <Copies/CopyRemovalDiag.h>
+#include <SaveLoad.h>
 #include <CrashHandler.h>
 #include <unordered_set>
 #include <Copies/CopyRemovalPolicy.h>
+#include <Copies/HeldClaimRule.h>
+#include <Copies/RiderClaimRule.h>
 
 #include <Games/References.h>
 #include <Games/Misc/SubtitleManager.h>
 
 #include <Forms/TESNPC.h>
+#include <Forms/TESObjectWEAP.h>
 #include <Interface/UI.h>
 #include <Forms/TESQuest.h>
 
 #include <BranchInfo.h>
 #include <Components.h>
+#include <Copies/DeadAtOwner.h>
 
 #include <Systems/InterpolationSystem.h>
 #include <Systems/AnimationSystem.h>
@@ -41,6 +56,7 @@
 #include <Events/ActorAddedEvent.h>
 #include <Events/ActorRemovedEvent.h>
 #include <Events/UpdateEvent.h>
+#include <Events/PartyLeadChangedEvent.h>
 #include <Events/ConnectedEvent.h>
 #include <Events/DisconnectedEvent.h>
 #include <Events/MountEvent.h>
@@ -72,6 +88,7 @@
 #include <Messages/NotifyFactionsChanges.h>
 #include <Messages/NotifyRemoveCharacter.h>
 #include <Messages/NotifyInventoryChanges.h>
+#include <Messages/NotifyEquipmentChanges.h>
 #include <Systems/SpawnReveal.h>
 #include <Messages/RequestOwnershipTransfer.h>
 #include <Messages/NotifyOwnershipTransfer.h>
@@ -225,7 +242,7 @@ struct PendingLine
 TiltedPhoques::Map<uint32_t, PendingLine> s_pendingLines;
 
 // A scene line left to this game's own copy of the scene, played after all if that scene says nothing here.
-// A copy runs its own AI but cannot complete its owner's packages, so its scene can sit in a phase without voicing the line.
+// A copy runs no AI, so its scene can sit in a phase without voicing the line until its owner's game says the step before is complete.
 struct SceneLine
 {
     String File;
@@ -247,7 +264,11 @@ bool StartLine(Actor* apActor, const char* acpFile) noexcept
     constexpr uint32_t cNoSound = 0xFFFFFFFF;
     uint32_t soundHandle[3]{};
     apActor->SpeakSound(acpFile, soundHandle);
-    return soundHandle[0] != cNoSound;
+    const bool cStarted = soundHandle[0] != cNoSound;
+    // The speak hook does not see a replayed line, so the sync audit hears it here.
+    if (cStarted)
+        SpeechAudit::NoteLine(apActor->formID, acpFile, SpeechAudit::kPlayed);
+    return cStarted;
 }
 
 // Reads the load state of the actor's lip file the way the game's own dialogue does (0x14066da92).
@@ -298,6 +319,9 @@ void RunPendingLines() noexcept
         Actor* pActor = Utils::GetByServerId<Actor>(it->first);
         if (!pActor || !pActor->GetNiNode() || pActor->actorState.IsDeadOrDying() || IsLineVoicedByLocalScene(pActor, cLine.SceneId, cLine.ScenePhase))
         {
+            // A line this game's own scene voices is heard there through the speak hook.
+            if (pActor && (!pActor->GetNiNode() || pActor->actorState.IsDeadOrDying()))
+                SpeechAudit::NoteLine(pActor->formID, cLine.File.c_str(), SpeechAudit::kNotHeardHere);
             it = s_pendingLines.erase(it);
             continue;
         }
@@ -317,11 +341,26 @@ void RunPendingLines() noexcept
         else if (cWaited > cGiveUpAfter)
         {
             spdlog::warn("Dialogue: {:X} says {}; the game had not started it after {} ms, so it is dropped", pActor->formID, cLine.File.c_str(), cWaited.count());
+            SpeechAudit::NoteLine(pActor->formID, cLine.File.c_str(), SpeechAudit::kNotStarted);
             it = s_pendingLines.erase(it);
         }
         else
             ++it;
     }
+}
+
+/**
+ * Say a scene line from its speaker's game on the copy here, and leave the copy's own part in the scene as it is.
+ *
+ * @param apActor The copy.
+ * @param aServerId Its server id.
+ * @param acFile The voice file.
+ */
+void SayOnCopy(Actor* apActor, const uint32_t aServerId, const String& acFile) noexcept
+{
+    // No scene id for the wait: it would otherwise be left to this game's scene.
+    if (!StartLine(apActor, acFile.c_str()))
+        s_pendingLines[aServerId] = PendingLine{acFile, GameId{}, 0, std::chrono::steady_clock::now()};
 }
 
 // A scene line left to this game's scene: if the scene speaks here, it voices the line; if it stays silent, the sender's line plays.
@@ -357,6 +396,7 @@ void RunSceneLines() noexcept
         }
 
         const PlayerCharacter* pPlayer = PlayerCharacter::Get();
+        bool said = false;
         if (pActor && pPlayer && pActor->GetNiNode() && !pActor->actorState.IsDeadOrDying())
         {
             const float cDistance = glm::distance(static_cast<glm::vec3>(pActor->position), static_cast<glm::vec3>(pPlayer->position));
@@ -365,11 +405,12 @@ void RunSceneLines() noexcept
                 spdlog::info("Dialogue: {:X} says {}; this scene said nothing here for {} ms, so the sender's line plays", pActor->formID, cLine.File.c_str(),
                              std::chrono::duration_cast<std::chrono::milliseconds>(cWaited).count());
                 s_silentScenes[cLine.SceneId] = cNow;
-                // No scene id from here on: the pending path would otherwise leave it to the scene again.
-                if (!StartLine(pActor, cLine.File.c_str()))
-                    s_pendingLines[it->first] = PendingLine{cLine.File, GameId{}, 0, cNow};
+                SayOnCopy(pActor, it->first, cLine.File);
+                said = true;
             }
         }
+        if (pActor && !said)
+            SpeechAudit::NoteLine(pActor->formID, cLine.File.c_str(), SpeechAudit::kNotHeardHere);
         it = s_sceneLines.erase(it);
     }
 }
@@ -404,14 +445,83 @@ TiltedPhoques::Map<uint32_t, uint32_t> s_lastConnectionCopies;
 // Removed copies the game still holds handles on: disabled, and freed once the game lets go (CopyRemovalPolicy.h).
 // The list never holds more than kMaxWaiting, whatever the game does, so copies cannot pile up.
 // RecentDeletes records every deletion, so the crash handler can tell when a register points at a freed copy.
+/** A removed copy on the waiting list. */
 struct WaitingCopy
 {
     uint32_t FormId{};
     uint32_t Handle{}; // tells this copy from a later actor on the same form id
     std::chrono::steady_clock::time_point QueuedAt{};
+    CopyRemovalDiag::RemovalPath QueuedBy{}; // TEMPORARY: the removal that queued it, for the CopyWait line
 };
 
 TiltedPhoques::Vector<WaitingCopy> s_waitingCopies;
+
+/**
+ * Put a removed copy on the waiting list: it is queued to be switched off at the start of the next frame, and freed once the game lets go of it (RunWaitingCopies).
+ *
+ * @param apActor The copy; never null.
+ * @param aFormId Its form id.
+ * @param aQueuedBy The removal that queues it.
+ */
+void QueueWaitingCopy(const Actor* apActor, const uint32_t aFormId, const CopyRemovalDiag::RemovalPath aQueuedBy) noexcept
+{
+    FrameStartSwitchOff::Queue(apActor);
+    s_waitingCopies.push_back(WaitingCopy{aFormId, apActor->GetHandle().handle.iBits, std::chrono::steady_clock::now(), aQueuedBy});
+}
+
+// The copies whose switch-off already waits for the save load asked for, so each is logged once.
+std::vector<uint32_t> s_leftToLoad;
+
+/**
+ * Leave queued switch-offs to the save load asked for, which deletes every copy itself.
+ * They go back to the queue: after the load their handles find nothing, and a load that does not go ahead lets them be switched off then.
+ *
+ * @param acHandles The queued handles, each once.
+ */
+void LeaveSwitchOffsToLoad(const std::vector<uint32_t>& acHandles) noexcept
+{
+    for (const uint32_t cHandle : acHandles)
+    {
+        if (std::find(s_leftToLoad.begin(), s_leftToLoad.end(), cHandle) != s_leftToLoad.end())
+            continue;
+        s_leftToLoad.push_back(cHandle);
+        if (const Actor* pActor = Cast<Actor>(TESObjectREFR::GetByHandle(cHandle)))
+            spdlog::info("CopyOff: {:X} left as it is: a save load was asked for, and the load deletes it", pActor->formID);
+    }
+    FrameStartSwitchOff::PutBack(acHandles);
+}
+
+/**
+ * Check whether this game itself switched a copy off: it is off, and our own code did not switch it off (ActorExtension::OffByOurCode).
+ * A script on the copy's base can do that as its 3D loads, such as the Headsman's DefaultDisableSelfOnLoad once the player is past Helgen.
+ *
+ * @param apActor The copy; never null.
+ * @return True when it is off and our code did not switch it off.
+ */
+bool IsSwitchedOffByThisGame(Actor* apActor) noexcept
+{
+    const ActorExtension* pExtension = apActor->GetExtension();
+    return apActor->IsDisabled() && pExtension && !pExtension->OffByOurCode;
+}
+
+/**
+ * Have the server send a removed copy's character again by announcing the cell again, unless this game itself switched the copy off.
+ * A copy gone with its cell (a load door) or switched off by our own code (FallStop, a base rebuilt) comes back that way.
+ * One a script of this game switched off would come back only to be switched off again, round after round.
+ *
+ * @param aFormId The removed copy.
+ * @param aOffByThisGame True when this game itself switched it off (IsSwitchedOffByThisGame, read before it was removed).
+ */
+void ReannounceUnlessOffByThisGame(const uint32_t aFormId, const bool aOffByThisGame) noexcept
+{
+    if (aOffByThisGame)
+    {
+        spdlog::info("Reannounce: copy {:X} was switched off by this game itself, not by its cell unloading or by our code; its character is not asked for again",
+                     aFormId);
+        return;
+    }
+    DiscoveryService::RequestCellReannounce();
+}
 
 // The waiting entry of that actor, by handle as well as id, or null when it is not waiting to be freed.
 WaitingCopy* FindWaitingCopy(const Actor* apActor) noexcept
@@ -542,35 +652,132 @@ TiltedPhoques::Vector<uint32_t> s_revivalsOnSwitchOn;
 // One its owner revived is marked by the server instead (RevivedSinceDeath), so that a game joining later knows it too.
 std::unordered_set<uint32_t> s_lifeFollowsOwner;
 
-// When the leader's game last switched each actor on here.
-// For a moment after, the actor is that game's to announce: its plugin or quest placed it, and this game's actor becomes its copy there.
-TiltedPhoques::Map<uint32_t, std::chrono::steady_clock::time_point> s_leaderSwitchedOnAt;
+// When an actor was last switched on here, and by which game.
+struct SwitchedOn
+{
+    std::chrono::steady_clock::time_point At{};
+    // By the leader's game; otherwise by this game's own script, with the leader here too.
+    bool ByLeadersGame{};
+};
+
+// For a moment after its switch on, an actor is the leader's game's to announce: that game's plugin or quest placed it, or runs the same script.
+// This game's actor then becomes its copy.
+// Announced from here first, the leader's own becomes a copy for a moment and loses the first action it makes as it appears, such as a dragon's take-off.
+TiltedPhoques::Map<uint32_t, SwitchedOn> s_switchedOn;
 constexpr auto cWaitForLeader = 5s;
 
-// True while the leader's game may still announce an actor it switched on here; logs the wait's end when nothing came.
+// Placed actors that were another game's copies here until this game let go of them: server id -> form id.
+// A record lasts until the server removes the character or the connection ends, so the server still has each one listed.
+TiltedPhoques::Map<uint32_t, uint32_t> s_droppedCopies;
+
+/**
+ * Remember that an actor was switched on here just now, so that the leader's game gets to announce it first (WaitsForLeader).
+ *
+ * @param aFormId The actor.
+ * @param aByLeadersGame Whether the leader's game switched it on, not this game's own script.
+ */
+void NoteSwitchedOn(const uint32_t aFormId, const bool aByLeadersGame) noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    for (auto entry = s_switchedOn.begin(); entry != s_switchedOn.end();)
+        entry = cNow - entry->second.At > 1min ? s_switchedOn.erase(entry) : std::next(entry);
+    s_switchedOn[aFormId] = SwitchedOn{cNow, aByLeadersGame};
+}
+
+/**
+ * Check whether an actor did something here by itself within the last few seconds.
+ *
+ * @param aWorld The world.
+ * @param apActor The actor.
+ * @param aWithin How long ago at most.
+ * @return True when this game carried out an action of its own for it in that time.
+ */
+bool ActedHereWithin(const World& aWorld, Actor* apActor, const std::chrono::milliseconds aWithin) noexcept
+{
+    const ActorExtension* pExtension = apActor ? apActor->GetExtension() : nullptr;
+    if (!pExtension || pExtension->LatestAnimation.EventName.empty())
+        return false;
+    const uint64_t cNow = aWorld.GetTick();
+    return cNow >= pExtension->LatestAnimation.Tick && cNow - pExtension->LatestAnimation.Tick <= static_cast<uint64_t>(aWithin.count());
+}
+
+/**
+ * Give an actor that becomes another game's copy what its owner's actions are replayed with.
+ * A dragon switched on here a moment ago may have perched by itself before its owner's game announced it, and a perched one refuses its owner's flight.
+ * Only a dragon's graph stays stuck like that; a walking NPC's takes the next step, and a graph started anew would stand a seated one up.
+ *
+ * @param aWorld The world.
+ * @param aEntity Its entity.
+ * @param apActor The actor.
+ * @param aJustSwitchedOn Whether it was switched on here and waited for its owner's game since.
+ */
+void SetUpReplay(World& aWorld, const entt::entity aEntity, Actor* apActor, const bool aJustSwitchedOn) noexcept
+{
+    AnimationSystem::Setup(aWorld, aEntity);
+    aWorld.get<RemoteAnimationComponent>(aEntity).ResetBeforeFirstAction = aJustSwitchedOn && apActor->IsDragon() && ActedHereWithin(aWorld, apActor, cWaitForLeader);
+}
+
+/**
+ * Check whether the party leader's copy stands loaded here, so that the leader's game has this place loaded too.
+ *
+ * @param aWorld The world.
+ * @return True when it has its 3D here.
+ */
+bool IsLeaderHere(World& aWorld) noexcept
+{
+    const uint32_t cLeaderId = aWorld.GetPartyService().GetLeaderPlayerId();
+    const auto view = aWorld.view<FormIdComponent, PlayerComponent, RemoteComponent>();
+    return std::any_of(std::begin(view), std::end(view),
+                       [view, cLeaderId](const entt::entity aEntity)
+                       {
+                           if (view.get<PlayerComponent>(aEntity).Id != cLeaderId)
+                               return false;
+                           Actor* pLeader = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(aEntity).Id));
+                           return pLeader && pLeader->GetNiNode();
+                       });
+}
+
+/**
+ * Check whether an actor is still another game's on the server, after this game let go of its copy of it.
+ *
+ * @param aFormId The actor.
+ * @return True when the server still has it.
+ */
+bool IsDroppedCopy(const uint32_t aFormId) noexcept
+{
+    return std::any_of(s_droppedCopies.begin(), s_droppedCopies.end(), [aFormId](const auto& acDropped) { return acDropped.second == aFormId; });
+}
+
+// True while the leader's game may still announce an actor switched on here; logs the wait's end when nothing came.
 // A body here whose life follows its owner's waits for as long as it takes: announced from here, this game's save would make it the party's body.
+// One this game's script switched off and on again is not waited for while the server still has it: no other game announces it again, and announced from here it is that game's copy at once.
 bool WaitsForLeader(const Actor* apActor, const bool aIsLeader) noexcept
 {
-    const auto cIt = s_leaderSwitchedOnAt.find(apActor->formID);
-    if (cIt == s_leaderSwitchedOnAt.end())
+    const auto cIt = s_switchedOn.find(apActor->formID);
+    if (cIt == s_switchedOn.end())
         return false;
     if (aIsLeader)
     {
-        s_leaderSwitchedOnAt.erase(cIt);
+        s_switchedOn.erase(cIt);
+        return false;
+    }
+    if (!cIt->second.ByLeadersGame && IsDroppedCopy(apActor->formID))
+    {
+        spdlog::info("Actor {:X} was switched on by this game's own script and is still another game's on the server; announced at once", apActor->formID);
         return false;
     }
     constexpr auto cForever = std::chrono::steady_clock::time_point::max();
-    if (cIt->second == cForever || std::chrono::steady_clock::now() - cIt->second < cWaitForLeader)
+    if (cIt->second.At == cForever || std::chrono::steady_clock::now() - cIt->second.At < cWaitForLeader)
         return true;
     const auto cSeconds = std::chrono::duration_cast<std::chrono::seconds>(cWaitForLeader).count();
     if (apActor->IsDead() && s_lifeFollowsOwner.contains(apActor->formID))
     {
         spdlog::info("Actor {:X} is a body here, and the leader's game sent no character within {} s of its switch on; left for that game to announce", apActor->formID, cSeconds);
-        s_leaderSwitchedOnAt[apActor->formID] = cForever;
+        cIt.value().At = cForever;
         return true;
     }
     spdlog::info("Actor {:X}: no character from the leader's game within {} s of its switch on; announced here", apActor->formID, cSeconds);
-    s_leaderSwitchedOnAt.erase(cIt);
+    s_switchedOn.erase(cIt);
     return false;
 }
 
@@ -663,6 +870,25 @@ void EnableGhost(const uint32_t aGhostFormId) noexcept
     spdlog::info("Ghost: reference {:X} is a normal local creature again{}", aGhostFormId, pGhost ? "" : " (not loaded)");
 }
 
+/**
+ * Leave a quest twin's ghost switched off as its stand-in is deleted by the game that ran it: no ghost any more, now off as this game's own.
+ * Its hidden mark goes, so a save keeps it off. Only one switched off already: any other comes back as a ghost does, when its stand-in goes.
+ *
+ * @param aGhostFormId The ghost's form id.
+ */
+void LeaveGhostOff(const uint32_t aGhostFormId) noexcept
+{
+    Actor* pGhost = Cast<Actor>(TESForm::GetById(aGhostFormId));
+    if (!pGhost || !pGhost->IsDisabled() || !pGhost->GetExtension())
+    {
+        spdlog::info("QuestTwins: the leader's actor that stood in for {:X} was deleted; this game's own is not switched off here, so it comes back", aGhostFormId);
+        return;
+    }
+    CopyRegistry::ForgetGhost(aGhostFormId);
+    pGhost->GetExtension()->SetHiddenHere(false);
+    spdlog::info("QuestTwins: the leader's actor that stood in for {:X} was deleted by its game; this game's own stays switched off", aGhostFormId);
+}
+
 // Another player's follower is shown on a copy, and this game's own reference stays as its save has it.
 // Null when no copy can be made or a save would keep her hidden; she is then shown on the reference, as any other NPC.
 Actor* FollowerCopy(Actor* apLocal, TESNPC* apOwnerBase, const uint32_t aServerId, const uint32_t aPlayerId) noexcept
@@ -720,13 +946,15 @@ void RunWaitingCopies() noexcept
     {
         // By handle: the game reuses a freed form id, and an id lookup would then free the actor that has it now.
         Actor* pActor = Cast<Actor>(TESObjectREFR::GetByHandle(waiting.Handle));
+        const uint32_t waitedMs = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - waiting.QueuedAt).count());
         if (!pActor || pActor->IsDeleted() || !pActor->IsTemporary())
         {
+            // TEMPORARY: which waiting copies are found gone, and how soon after they were queued (live-copy-grid-edge).
+            CopyRemovalDiag::LogGoneWhileWaiting(waiting.FormId, pActor, waiting.QueuedBy, waitedMs);
             CopyRegistry::ForgetOwnCopy(waiting.FormId);
             continue; // gone already, which is the outcome we wanted
         }
 
-        const auto waitedMs = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - waiting.QueuedAt).count());
         const bool overBound = stillWaiting.size() >= CopyRemovalPolicy::kMaxWaiting;
         const uint32_t handles = OutstandingHandles(pActor);
         const auto reason = CopyRemovalPolicy::ReleaseReason(handles, waitedMs, overBound);
@@ -1007,6 +1235,41 @@ bool IsPlaceLoadedHere(World& aWorld, const GameId& acWorldSpaceId, const GameId
     return std::abs(cCoordinates.X - pTES->centerGridX) <= 2 && std::abs(cCoordinates.Y - pTES->centerGridY) <= 2;
 }
 
+/**
+ * Check whether a character whose copy waits for its 3D belongs beside this player, so that its copy is put in the player's cell.
+ * Another player inside an interior goes by that interior, the cell the server last sent for them: it must be this player's cell.
+ * Any other character goes by the loaded grid around this player outdoors, wider for a dragon, and waits while this player is indoors.
+ * Not IsPlaceLoadedHere: a spawn message names no worldspace, and a dragon counts from farther away.
+ *
+ * @param aWorld The world, for the mod ids.
+ * @param acSpawn The character's spawn message, with its cell as the server last sent it.
+ * @param acPosition Where its owner last reported it.
+ * @param apPlayerCell This player's cell.
+ * @param aPlayerOutdoors True when this player is in a worldspace.
+ * @param acPlayerGrid The centre of the loaded grid around this player.
+ * @return True when its copy is to be put in this player's cell.
+ */
+bool IsWaitingCharacterHere(World& aWorld, const CharacterSpawnRequest& acSpawn, const glm::vec3& acPosition, const TESObjectCELL* apPlayerCell, bool aPlayerOutdoors,
+                            const GridCellCoords& acPlayerGrid) noexcept
+{
+    // Only a player's: on each of their cell changes the server sends every other game their new cell or removes them, which keeps it current here.
+    if (acSpawn.IsPlayer)
+    {
+        const auto* pCell = Cast<TESObjectCELL>(TESForm::GetById(aWorld.GetModSystem().GetGameId(acSpawn.CellId)));
+        if (pCell && pCell->IsInterior())
+            return pCell == apPlayerCell;
+    }
+
+    if (!aPlayerOutdoors)
+        return false;
+
+    // A dragon can fight well outside the 5x5 grid, so it is created at the server's wide range too.
+    // Not a stand-in (FormId set): outside the loaded cells the game deletes it at once, and it would be remade every frame.
+    const bool cIsDragon = acSpawn.IsDragon && acSpawn.FormId == GameId{};
+    const GridCellCoords cCharacterCoords = GridCellCoords::CalculateGridCellCoords(acPosition.x, acPosition.y);
+    return GridCellCoords::IsCellInGridCell(cCharacterCoords, acPlayerGrid, cIsDragon);
+}
+
 } // namespace
 
 CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport) noexcept
@@ -1017,6 +1280,7 @@ CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher,
     m_referenceAddedConnection = m_dispatcher.sink<ActorAddedEvent>().connect<&CharacterService::OnActorAdded>(this);
     m_referenceRemovedConnection = m_dispatcher.sink<ActorRemovedEvent>().connect<&CharacterService::OnActorRemoved>(this);
     m_inventoryChangesConnection = m_dispatcher.sink<NotifyInventoryChanges>().connect<&CharacterService::OnNotifyInventoryChanges>(this);
+    m_equipmentChangesConnection = m_dispatcher.sink<NotifyEquipmentChanges>().connect<&CharacterService::OnNotifyEquipmentChanges>(this);
 
     m_updateConnection = m_dispatcher.sink<UpdateEvent>().connect<&CharacterService::OnUpdate>(this);
     m_actionConnection = m_dispatcher.sink<ActionEvent>().connect<&CharacterService::OnActionEvent>(this);
@@ -1055,6 +1319,7 @@ CharacterService::CharacterService(World& aWorld, entt::dispatcher& aDispatcher,
     m_actorTeleportConnection = m_dispatcher.sink<NotifyActorTeleport>().connect<&CharacterService::OnNotifyActorTeleport>(this);
 
     m_partyJoinedConnection = aDispatcher.sink<PartyJoinedEvent>().connect<&CharacterService::OnPartyJoinedEvent>(this);
+    m_partyLeadChangedConnection = aDispatcher.sink<PartyLeadChangedEvent>().connect<&CharacterService::OnPartyLeadChanged>(this);
 }
 
 // A copy just made for this character has this form id, so no other character may still point at it.
@@ -1119,7 +1384,7 @@ void CharacterService::ReconcileActorData(
         // Equipping and unequipping read the actor's AI process: an actor not loaded here has none, and the game crashes on it.
         if (!apActor->HasLoadedProcess())
         {
-            PendingInventory pending{acActorData.InitialInventory, apActor, 0, aOwnershipEpoch};
+            PendingInventory pending{acActorData.InitialInventory, apActor, 0, aOwnershipEpoch, aIsLocalOwner};
             if (const auto* pRemote = m_world.try_get<RemoteComponent>(aEntity))
                 pending.ServerId = pRemote->Id;
             else if (const auto* pLocal = m_world.try_get<LocalComponent>(aEntity))
@@ -1132,7 +1397,7 @@ void CharacterService::ReconcileActorData(
             m_pendingInventories.erase(apActor->formID);
             const Inventory currentInventory = apActor->GetActorInventory();
             if (currentInventory.Entries != acActorData.InitialInventory.Entries || currentInventory.CurrentMagicEquipment != acActorData.InitialInventory.CurrentMagicEquipment)
-                apActor->SetActorInventory(acActorData.InitialInventory);
+                apActor->SetActorInventory(acActorData.InitialInventory, aIsLocalOwner);
         }
     }
 
@@ -1166,62 +1431,19 @@ void CharacterService::ReconcileActorData(
             apActor->SetWeaponDrawnEx(acActorData.IsWeaponDrawn);
     }
     else
-        m_weaponDrawUpdates[apActor->formID] = {acActorData.IsWeaponDrawn};
-}
-
-// Sends, per kind of item (same base, same extra data), the count difference as an ordinary inventory change.
-// The server applies it to its copy and relays it to the other players.
-// Used for a follower whose gear another game overwrote on the server while it owned her.
-void CharacterService::SendInventoryDifference(Actor* apActor, const uint32_t aServerId, const uint32_t aOwnershipEpoch, const Inventory& acServerInventory) const noexcept
-{
-    if (!apActor || !m_transport.IsConnected())
-        return;
-
-    const Inventory mine = apActor->GetActorInventory();
-    const auto countIn = [](const Inventory& acInventory, const Inventory::Entry& acKind)
     {
-        int32_t count = 0;
-        for (const auto& entry : acInventory.Entries)
-            if (entry.CanBeMerged(acKind))
-                count += entry.Count;
-        return count;
-    };
-
-    TiltedPhoques::Vector<Inventory::Entry> done;
-    const auto alreadyDone = [&done](const Inventory::Entry& acKind)
-    { return std::any_of(done.begin(), done.end(), [&acKind](const Inventory::Entry& acDone) { return acDone.CanBeMerged(acKind); }); };
-
-    int32_t added = 0, removed = 0;
-    for (const Inventory* pSide : {&mine, &acServerInventory})
-    {
-        for (const auto& kind : pSide->Entries)
-        {
-            if (alreadyDone(kind))
-                continue;
-            done.push_back(kind);
-            const int32_t difference = countIn(mine, kind) - countIn(acServerInventory, kind);
-            if (difference == 0)
-                continue;
-
-            RequestInventoryChanges request;
-            request.ServerId = aServerId;
-            request.OwnershipEpoch = aOwnershipEpoch;
-            request.Item = kind;
-            request.Item.Count = difference;
-            request.Drop = false;
-            request.UpdateClients = true;
-            m_transport.Send(request);
-            if (difference > 0)
-                ++added;
-            else
-                ++removed;
-        }
+        WeaponDrawData draw(acActorData.IsWeaponDrawn);
+        if (const auto* pAnimation = m_world.try_get<RemoteAnimationComponent>(aEntity))
+            draw.m_actionTickWhenQueued = pAnimation->LastRanAction.Tick;
+        m_weaponDrawUpdates[apActor->formID] = draw;
     }
-
-    spdlog::info("Follower {:X}: the server's copy of her inventory put right ({} kinds of item added there, {} taken away)", apActor->formID, added, removed);
 }
 
-bool CharacterService::RequestOwnership(const uint32_t aFormId, const uint32_t aServerId, const entt::entity aEntity, const bool aKillingBlow) const noexcept
+/**
+ * Ask the server for an actor another game runs, at the ownership epoch this game knows; the reason picks the server's rule.
+ * False when no request went out: the actor is not loaded, is a player or a player's summon, or is not a copy here.
+ */
+bool CharacterService::RequestOwnership(const uint32_t aFormId, const uint32_t aServerId, const entt::entity aEntity, const ClaimReason aReason) const noexcept
 {
     Actor* pActor = Cast<Actor>(TESForm::GetById(aFormId));
     if (!pActor)
@@ -1253,7 +1475,8 @@ bool CharacterService::RequestOwnership(const uint32_t aFormId, const uint32_t a
     // The server lets a player claim their own follower whoever leads the party (see CanClaimOwnership).
     // A body is nobody's follower: it goes by the rules for bodies, flag or no flag.
     request.Follower = pActor->IsPlayerFollower() && !pActor->IsDead();
-    request.KillingBlow = aKillingBlow;
+    request.KillingBlow = aReason == ClaimReason::KillingBlow;
+    request.Held = aReason == ClaimReason::Held;
 
     if (!m_transport.Send(request))
         return false;
@@ -1266,16 +1489,16 @@ void CharacterService::ClaimForKillingBlow(const uint32_t aFormId) noexcept
     constexpr auto cKillWithin = std::chrono::seconds(3);
 
     auto view = m_world.view<FormIdComponent, RemoteComponent>();
-    const auto it = Utils::FindByFormId(view, aFormId);
-    if (!it)
+    const auto cActorEntity = Utils::FindByFormId(view, aFormId);
+    if (!cActorEntity)
         return;
 
-    const uint32_t cServerId = view.get<RemoteComponent>(*it).Id;
+    const uint32_t cServerId = view.get<RemoteComponent>(*cActorEntity).Id;
     const auto cNow = std::chrono::steady_clock::now();
     if (const auto pending = m_killingBlows.find(cServerId); pending != m_killingBlows.end() && cNow < pending->second)
         return;
 
-    if (!RequestOwnership(aFormId, cServerId, *it, true))
+    if (!RequestOwnership(aFormId, cServerId, *cActorEntity, ClaimReason::KillingBlow))
         return;
     m_killingBlows[cServerId] = cNow + cKillWithin;
     spdlog::info("KillingBlow: {:X} (server id {:X}) is protected, so its owner's game cannot let this player kill it; asked for it, to kill it here", aFormId, cServerId);
@@ -1304,15 +1527,15 @@ void CharacterService::ReviveActor(const uint32_t aFormId) noexcept
 
     // Revived here directly: this game's own actor, whose word reaches every game, or a body dead only here.
     auto view = m_world.view<FormIdComponent, RemoteComponent>();
-    const auto it = Utils::FindByFormId(view, aFormId);
-    if (!it || !view.get<RemoteComponent>(*it).DeadAtOwner)
+    const auto cActorEntity = Utils::FindByFormId(view, aFormId);
+    if (!cActorEntity || !view.get<RemoteComponent>(*cActorEntity).DeadAtOwner)
     {
         pActor->Respawn();
         return;
     }
 
-    const uint32_t cServerId = view.get<RemoteComponent>(*it).Id;
-    if (!RequestOwnership(aFormId, cServerId, *it))
+    const uint32_t cServerId = view.get<RemoteComponent>(*cActorEntity).Id;
+    if (!RequestOwnership(aFormId, cServerId, *cActorEntity))
         return;
     m_revivals[cServerId] = std::chrono::steady_clock::now() + cReviveWithin;
     spdlog::info("Revive: {:X} (server id {:X}) is another game's, and only its owner's word reaches every game; asked for it, to revive it here", aFormId, cServerId);
@@ -1334,9 +1557,16 @@ void CharacterService::RunRevivalsOnSwitchOn() noexcept
     });
 }
 
+/**
+ * A loaded game has each reference as its save has it, so what is disabled now is not this game's hiding.
+ * One still enabled is hidden again by the ghost checks, and enabling one the save disabled would be wrong.
+ * The server is sent what the player now carries, after the inventory changes already waiting to be sent.
+ */
 void CharacterService::OnGameLoaded() noexcept
 {
     s_revivalsOnSwitchOn.clear();
+    // A load sends no inventory changes, so the server still lists what the player had before it.
+    m_world.GetRunner().Queue([&transport = m_transport] { ServerInventory::SendOwn(transport); });
 
     const auto forget = [](const uint32_t aFormId)
     {
@@ -1354,10 +1584,16 @@ void CharacterService::OnGameLoaded() noexcept
 
 /**
  * Switch off the copies queued since the last frame (FrameStartSwitchOff): removed copies, and copies whose ragdoll falls away under the ground (FallStop).
+ * While a save load is asked for they wait for it, as the load deletes them.
  * Called on the main thread at the start of a frame.
  */
 void CharacterService::DisableQueuedCopies() noexcept
 {
+    // Once the game has built a save load request, it carries out a switch-off only inside the load, after the load has deleted the copy, and crashes on it (SkyrimVR.exe+0x714EB2).
+    const bool cLoadAsked = SaveLoad::IsLoadAsked();
+    if (!cLoadAsked)
+        s_leftToLoad.clear();
+
     std::vector<uint32_t> handles = FrameStartSwitchOff::TakeQueued();
     if (handles.empty() || IsProcessExiting())
         return;
@@ -1365,6 +1601,12 @@ void CharacterService::DisableQueuedCopies() noexcept
     // A copy can be queued twice in a frame (removed by discovery, then by the server); its disable has not landed yet the second time.
     std::sort(handles.begin(), handles.end());
     handles.erase(std::unique(handles.begin(), handles.end()), handles.end());
+
+    if (cLoadAsked)
+    {
+        LeaveSwitchOffsToLoad(handles);
+        return;
+    }
 
     for (const uint32_t cHandle : handles)
     {
@@ -1378,13 +1620,18 @@ void CharacterService::DisableQueuedCopies() noexcept
             spdlog::info("CopyOff: {:X} left as it is: it has no 3D, so the game may be disposing of it", pActor->formID);
             continue;
         }
+        // A loot window still open on it would let the player take items whose data the game frees with the copy.
+        if (ContainerMenuRefresh::CloseIfShowing(pActor))
+            spdlog::info("CopyOff: {:X} closed the container menu showing it before switching it off", pActor->formID);
         pActor->Disable();
 #ifdef SKYRIMVR
         const char* cpLanded = pActor->IsDisabled() ? "disabled at once" : "the disable not landed yet";
+        // TEMPORARY: where the copy stands as it is switched off (live-copy-grid-edge).
+        const std::string cPlace = CopyRemovalDiag::DescribePlace(pActor);
         if (const uint32_t cThread = GetCurrentThreadId(); cThread == GameMainThreadId())
-            spdlog::info("CopyOff: {:X} switched off at the start of a frame, on the main thread; {}", pActor->formID, cpLanded);
+            spdlog::info("CopyOff: {:X} switched off at the start of a frame, on the main thread; {}; {}", pActor->formID, cpLanded, cPlace);
         else
-            spdlog::info("CopyOff: {:X} switched off at the start of a frame, on thread {}; {}", pActor->formID, cThread, cpLanded);
+            spdlog::info("CopyOff: {:X} switched off at the start of a frame, on thread {}; {}; {}", pActor->formID, cThread, cpLanded, cPlace);
 #endif
     }
 }
@@ -1396,19 +1643,32 @@ void CharacterService::FollowOwnersLife(const uint32_t aFormId) noexcept
 
 void CharacterService::LeaderSwitchedOn(const uint32_t aFormId) noexcept
 {
-    const auto cNow = std::chrono::steady_clock::now();
-    for (auto entry = s_leaderSwitchedOnAt.begin(); entry != s_leaderSwitchedOnAt.end();)
-        entry = cNow - entry->second > 1min ? s_leaderSwitchedOnAt.erase(entry) : std::next(entry);
-    s_leaderSwitchedOnAt[aFormId] = cNow;
+    NoteSwitchedOn(aFormId, true);
     AnnounceAgain(aFormId);
+}
+
+/**
+ * This game's own script switched an actor on, as a party member: the leader's game, when the leader is here too, gets to announce it first.
+ * Both games run the same quest script, and the NPCs near the leader are run by the leader's game.
+ *
+ * @param aFormId The actor, switched on just now.
+ */
+void CharacterService::SwitchedOnByOwnScript(const uint32_t aFormId) noexcept
+{
+    // Applying the leader's switch here (ObjectService::ApplyReferenceEnable) reports a switch on too; that one is noted already.
+    const auto cNoted = s_switchedOn.find(aFormId);
+    if (cNoted != s_switchedOn.end() && cNoted->second.ByLeadersGame)
+        return;
+    if (IsLeaderHere(m_world))
+        NoteSwitchedOn(aFormId, false);
 }
 
 void CharacterService::AnnounceAgain(const uint32_t aFormId) noexcept
 {
     auto view = m_world.view<FormIdComponent>();
-    const auto it = Utils::FindByFormId(view, aFormId);
-    if (it && std::find(s_notAnnounced.begin(), s_notAnnounced.end(), *it) == s_notAnnounced.end())
-        s_notAnnounced.push_back(*it);
+    const auto cActorEntity = Utils::FindByFormId(view, aFormId);
+    if (cActorEntity && std::find(s_notAnnounced.begin(), s_notAnnounced.end(), *cActorEntity) == s_notAnnounced.end())
+        s_notAnnounced.push_back(*cActorEntity);
 }
 
 void CharacterService::DeleteTempActor(const uint32_t aFormId) noexcept
@@ -1431,8 +1691,7 @@ void CharacterService::DeleteTempActor(const uint32_t aFormId) noexcept
         {
             spdlog::info("Temporary Remote Held {:X}: {} handle(s) still on it, disabled and queued ({} of {} slots used); the server removed it",
                          aFormId, handles, s_waitingCopies.size() + 1, CopyRemovalPolicy::kMaxWaiting);
-            FrameStartSwitchOff::Queue(pActor);
-            s_waitingCopies.push_back(WaitingCopy{aFormId, pActor->GetHandle().handle.iBits, std::chrono::steady_clock::now()});
+            QueueWaitingCopy(pActor, aFormId, CopyRemovalDiag::RemovalPath::Server);
             ReleaseGhostOf(aFormId);
             return;
         }
@@ -1474,7 +1733,7 @@ void CharacterService::RunNotAnnounced() const noexcept
         if (!pActor)
             continue;
 
-        const bool cWaitedForLeader = s_leaderSwitchedOnAt.contains(pActor->formID);
+        const bool cWaitedForLeader = s_switchedOn.contains(pActor->formID);
         if (WaitsForLeader(pActor, m_world.GetPartyService().IsLeader()) || !pActor->parentCell)
         {
             s_notAnnounced.push_back(cEntity);
@@ -1514,8 +1773,12 @@ void CharacterService::OnActorAdded(const ActorAddedEvent& acEvent) noexcept
 
     if (it != std::end(view))
     {
+        // An actor the game made again for a known copy starts with a fresh extension: the owner's word on its death is copied over.
         if (Actor* pActor = Cast<Actor>(TESForm::GetById(acEvent.FormId)))
+        {
             pActor->GetExtension()->SetRemote(true);
+            DeadAtOwner::SetOnActor(pActor, view.get<RemoteComponent>(*it).DeadAtOwner);
+        }
 
         entity = *it;
     }
@@ -1523,7 +1786,12 @@ void CharacterService::OnActorAdded(const ActorAddedEvent& acEvent) noexcept
         entity = m_world.create();
 
     m_world.emplace_or_replace<FormIdComponent>(entity, acEvent.FormId);
-    m_world.emplace_or_replace<EarlyAnimationBufferComponent>(entity);
+    auto& earlyActions = m_world.emplace_or_replace<EarlyAnimationBufferComponent>(entity).Actions;
+    // Any NPC that appears can act before it is found here: that action is kept, and sent with the later ones if this game comes to run it.
+    // A dragon a script switches on takes off at once, and its copies never heard of it.
+    constexpr auto cJustBefore = 2s;
+    if (pActor && ActedHereWithin(m_world, pActor, cJustBefore))
+        earlyActions.push_back(pActor->GetExtension()->LatestAnimation);
 
     ProcessNewEntity(entity);
 }
@@ -1537,32 +1805,28 @@ void CharacterService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
             pExtension->Reconciliation = ActorExtension::ReconciliationStage::None;
     }
 
+    // Freed by the game: its temporary id will name another actor, which must not be taken for this hidden one.
+    if (!acEvent.pActor && QuestTwins::ForgetFreedActor(acEvent.FormId))
+        spdlog::info("QuestTwins: actor {:X} of this game, hidden behind the leader's, was freed by the game; forgotten", acEvent.FormId);
+
     m_pendingLeveledConforms.erase(acEvent.FormId);
     m_conformEquipment.erase(acEvent.FormId);
     InterpolationSystem::Forget(acEvent.FormId);
 
     auto view = m_world.view<FormIdComponent>();
-    const auto entityIt = Utils::FindByFormId(view, acEvent.FormId);
+    const auto cActorEntity = Utils::FindByFormId(view, acEvent.FormId);
 
-    if (!entityIt)
+    if (!cActorEntity)
     {
         // Not an error: the game removes many actors this client never tracked, dozens at once on a cell change.
         spdlog::debug("Actor removed that was not tracked here: {:X}", acEvent.FormId);
         return;
     }
 
-    const auto cId = *entityIt;
+    const auto cId = *cActorEntity;
 
     auto& formIdComponent = view.get<FormIdComponent>(cId);
-    CancelServerAssignment(*entityIt, formIdComponent.Id, acEvent.pActor);
-
-    m_world.remove<EarlyAnimationBufferComponent>(cId);
-
-    if (m_world.all_of<FormIdComponent>(cId))
-        m_world.remove<FormIdComponent>(cId);
-
-    if (m_world.orphan(cId))
-        m_world.destroy(cId);
+    StopTracking(cId, formIdComponent.Id, acEvent.pActor, false);
 
     VRBodySync::ClearRemotePose(acEvent.FormId);
 
@@ -1580,6 +1844,7 @@ void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     }
     {
         PerfScope perfScope("CharacterService::RunLocalUpdates");
+        m_world.ctx().at<ActorValueService>().RunDeathStateUpdates();
         RunLocalUpdates();
     }
     {
@@ -1599,14 +1864,19 @@ void CharacterService::OnUpdate(const UpdateEvent& acUpdateEvent) noexcept
     RunNotAnnounced();
     RunRevivalsOnSwitchOn();
     RunGhostChecks();
+    RunQuestTwins();
     SpawnReveal::Tick();
     RunFollowerReclaims();
+    RunLeadTakeover();
     RunLeaderClaims();
     RunFollowerReports();
     RunReleasedGhosts();
     RunPendingLines();
     RunSceneLines();
     Takeover::Run(m_world);
+    // TEMPORARY (NpcHitDiag).
+    NpcHitDiag::Report();
+    NpcHitDiag::NoteTargets(m_world);
 
     {
         PerfScope perfScope("CharacterService::RunFactionsUpdates");
@@ -1657,8 +1927,7 @@ void CharacterService::OnConnected(const ConnectedEvent& acConnectedEvent) const
                 {
                     spdlog::info("Leftover copy {:X} from the last connection: {} handle(s) still on it, disabled and queued ({} of {} slots used)",
                                  formIdComponent.Id, handles, s_waitingCopies.size() + 1, CopyRemovalPolicy::kMaxWaiting);
-                    FrameStartSwitchOff::Queue(pActor);
-                    s_waitingCopies.push_back(WaitingCopy{formIdComponent.Id, pActor->GetHandle().handle.iBits, std::chrono::steady_clock::now()});
+                    QueueWaitingCopy(pActor, formIdComponent.Id, CopyRemovalDiag::RemovalPath::Leftover);
                 }
                 else
                 {
@@ -1711,7 +1980,8 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     s_followerReports.clear();
     // A party joined later switches its actors on again, which marks them again.
     s_lifeFollowsOwner.clear();
-    s_leaderSwitchedOnAt.clear();
+    s_switchedOn.clear();
+    s_droppedCopies.clear();
 
     auto remoteView = m_world.view<FormIdComponent, RemoteComponent>();
     for (auto entity : remoteView)
@@ -1734,7 +2004,12 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
             pActor->Delete();
         }
         else
+        {
             pExtension->SetRemote(false);
+            // The other player's bones stop here: left in place, they would hold the actor in that pose.
+            InterpolationSystem::Forget(formIdComponent.Id);
+            VRBodySync::ClearRemotePose(formIdComponent.Id);
+        }
     }
 
     // A copy of another player's follower does not stay on as a second one, even one not loaded yet: this game's own comes back with the ghosts below.
@@ -1765,9 +2040,11 @@ void CharacterService::OnDisconnected(const DisconnectedEvent& acDisconnectedEve
     s_silentScenes.clear();
     s_revivalsOnSwitchOn.clear();
 
-    m_world.clear<WaitingForAssignmentComponent, LocalComponent, RemoteComponent>();
+    // The lists of actions go too: nothing sends them while offline, and they would only grow.
+    m_world.clear<WaitingForAssignmentComponent, LocalComponent, LocalAnimationComponent, RemoteComponent>();
 
     ReleaseAllGhosts();
+    QuestTwins::Forget();
     s_releasedGhosts.clear();
     s_hiddenFollowers.clear();
     for (const auto& [formId, pickFormId] : m_pendingLeveledConforms)
@@ -1878,7 +2155,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
         // This player's follower coming back: her gear here is the truth, and the server's copy is corrected instead.
         const bool cMyFollower = pActor->IsPlayerFollower();
         if (cMyFollower)
-            SendInventoryDifference(pActor, acMessage.ServerId, acMessage.OwnershipEpoch, acMessage.CurrentInventory);
+            ServerInventory::SendDifference(m_transport, pActor, acMessage.ServerId, acMessage.OwnershipEpoch, acMessage.CurrentInventory);
 
         auto& localAnimationComponent = m_world.emplace_or_replace<LocalAnimationComponent>(cEntity);
 
@@ -1963,7 +2240,7 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
 
             const entt::entity copyEntity = m_world.create();
             auto& copyRemote = m_world.emplace<RemoteComponent>(copyEntity, acMessage.ServerId, pCopy->formID, acMessage.OwnershipEpoch);
-            copyRemote.DeadAtOwner = acMessage.IsDead;
+            DeadAtOwner::Set(copyRemote, pCopy, acMessage.IsDead);
             if (pCopy->baseForm)
                 copyRemote.CachedBaseId = pCopy->baseForm->formID;
             ClaimCopyId(copyEntity, pCopy->formID);
@@ -1976,14 +2253,19 @@ void CharacterService::OnAssignCharacter(const AssignCharacterResponse& acMessag
             return;
         }
 
-        m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, formIdComponent->Id, acMessage.OwnershipEpoch).DeadAtOwner = acMessage.IsDead;
+        // TEMPORARY: a seated NPC's state before it is moved to its owner's place.
+        Takeover::LogBecomingCopy(pActor, "its assignment went to another game");
+        auto& remoteComponent = m_world.emplace_or_replace<RemoteComponent>(cEntity, acMessage.ServerId, formIdComponent->Id, acMessage.OwnershipEpoch);
+        DeadAtOwner::Set(remoteComponent, pActor, acMessage.IsDead);
+        // This player's own follower is asked for below.
+        remoteComponent.ClaimWhenNear = m_world.GetPartyService().IsLeader() && !pActor->IsPlayerFollower();
 
         pActor->GetExtension()->SetRemote(true);
 
         m_world.remove<EarlyAnimationBufferComponent>(cEntity);
         // Where its owner has it, until its movement arrives: the leader's claim is judged by it (IsNearLocalPlayer).
         InterpolationSystem::Setup(m_world, cEntity).Position = acMessage.Position;
-        AnimationSystem::Setup(m_world, cEntity);
+        SetUpReplay(m_world, cEntity, pActor, s_switchedOn.contains(pActor->formID));
         AnimationSystem::AddActionsForReplay(m_world.get<RemoteAnimationComponent>(cEntity), acMessage.ActionsToReplay);
         // This path adopted a levelled reference without ever seeing the owner's base; the response carries it now.
         MarkForeignGraph(m_world, cEntity, pActor, acMessage.BaseId);
@@ -2078,12 +2360,14 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         return;
     }
 
-    auto remoteView = m_world.view<RemoteComponent>();
-    const auto remoteItor = Utils::FindById<RemoteComponent>(remoteView, acMessage.ServerId);
+    QuestTwins::Note(acMessage);
 
-    if (remoteItor)
+    auto remoteView = m_world.view<RemoteComponent>();
+    const auto cExistingEntity = Utils::FindById<RemoteComponent>(remoteView, acMessage.ServerId);
+
+    if (cExistingEntity)
     {
-        const entt::entity cExisting = *remoteItor;
+        const entt::entity cExisting = *cExistingEntity;
         const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(cExisting);
         const bool hasActor = m_world.all_of<WaitingFor3D>(cExisting) || (pFormIdComponent && TESForm::GetById(pFormIdComponent->Id));
 
@@ -2102,11 +2386,14 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
                 spdlog::debug("Character with remote id {:X} is already spawned.", acMessage.ServerId);
 
             // The server's word on whether the owner's actor is dead; the copy itself is only changed below, when stale.
-            remoteComponent.DeadAtOwner = acMessage.IsDead;
-            // Its mark too, kept for an announcement from here (BuildActorData).
+            DeadAtOwner::Set(remoteComponent, nullptr, acMessage.IsDead);
+            // Its marks too, kept for an announcement from here (BuildActorData) and for the hit hooks.
             if (pFormIdComponent)
                 if (Actor* pActor = Cast<Actor>(TESForm::GetById(pFormIdComponent->Id)); pActor && pActor->GetExtension())
+                {
                     pActor->GetExtension()->RevivedSinceDeath = acMessage.RevivedSinceDeath;
+                    DeadAtOwner::SetOnActor(pActor, acMessage.IsDead);
+                }
 
             // Position, cell and death state normally arrive through the movement and death paths, and are left alone.
             // The server withholds updates for characters outside the loaded grid, and re-sends the spawn on return.
@@ -2183,6 +2470,8 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
                 pWaiting->SpawnRequest.IsWeaponDrawn = acMessage.IsWeaponDrawn;
                 pWaiting->SpawnRequest.OwnershipEpoch = acMessage.OwnershipEpoch;
                 pWaiting->SpawnRequest.FollowerOfPlayerId = acMessage.FollowerOfPlayerId;
+                // The cell decides where a waiting copy of another player goes (IsWaitingCharacterHere).
+                pWaiting->SpawnRequest.CellId = acMessage.CellId;
             }
 
             return;
@@ -2215,12 +2504,12 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             const bool cSameKind = pOwn && pSentBase && pOwn->baseForm == pSentBase;
 
             const auto view = m_world.view<FormIdComponent>();
-            const auto itor = Utils::FindByFormId(view, cOwnId);
+            const auto cOwnEntity = Utils::FindByFormId(view, cOwnId);
 
             if (pOwn && !pOwn->IsDeleted() && cSameKind)
             {
                 pActor = pOwn;
-                entity = itor ? *itor : m_world.create();
+                entity = cOwnEntity ? *cOwnEntity : m_world.create();
                 spdlog::info("HandedAway: server character {:X} is this game's own actor {:X} come back; it is that actor again and no copy is made", acMessage.ServerId, cOwnId);
             }
             else
@@ -2228,8 +2517,8 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
                 spdlog::info("HandedAway: server character {:X} came back, but the actor it was here ({:X}) is {}; a copy is made", acMessage.ServerId, cOwnId,
                              !pOwn ? "not loaded" : pOwn->IsDeleted() ? "deleted" : "another creature now");
                 // The actor now carrying that id was held back from the server because of the record, so it is processed now.
-                if (pOwn && itor)
-                    ProcessNewEntity(*itor);
+                if (pOwn && cOwnEntity)
+                    ProcessNewEntity(*cOwnEntity);
             }
         }
     }
@@ -2272,9 +2561,9 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         const uint32_t cActorId = World::Get().GetModSystem().GetGameId(acMessage.FormId);
 
         auto waitingView = m_world.view<FormIdComponent, WaitingForAssignmentComponent>();
-        const auto waitingItor = Utils::FindByFormId(waitingView, cActorId);
+        const auto cWaitingEntity = Utils::FindByFormId(waitingView, cActorId);
 
-        if (waitingItor)
+        if (cWaitingEntity)
         {
             spdlog::info("Character with form id {:X} already has a spawn request in progress.", cActorId);
             return;
@@ -2342,10 +2631,10 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
             StopHiding(pActor);
 
             const auto view = m_world.view<FormIdComponent>();
-            const auto itor = Utils::FindByFormId(view, cActorId);
+            const auto cActorEntity = Utils::FindByFormId(view, cActorId);
 
-            if (itor)
-                entity = *itor;
+            if (cActorEntity)
+                entity = *cActorEntity;
             else
                 entity = m_world.create();
         }
@@ -2358,7 +2647,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     }
 
     // Its character came, so the wait for the leader's game is over.
-    s_leaderSwitchedOnAt.erase(pActor->formID);
+    const bool cJustSwitchedOn = s_switchedOn.erase(pActor->formID) > 0;
 
     // The base name lets two players' logs be compared: a leveled creature can resolve to a different animal on each side.
     const auto* pSpawnedBase = Cast<TESNPC>(pActor->baseForm);
@@ -2400,7 +2689,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
         ApplyLeveledNpcPick(pActor, acMessage.LeveledNpcPickId, &acMessage.InventoryContent);
 
     auto& newRemote = m_world.emplace_or_replace<RemoteComponent>(*entity, acMessage.ServerId, pActor->formID, acMessage.OwnershipEpoch);
-    newRemote.DeadAtOwner = acMessage.IsDead;
+    DeadAtOwner::Set(newRemote, pActor, acMessage.IsDead);
     // Kept now too: a reference handed back to this game before its 3D comes keeps the mark.
     if (ActorExtension* pExtension = pActor->GetExtension())
         pExtension->RevivedSinceDeath = acMessage.RevivedSinceDeath;
@@ -2411,7 +2700,7 @@ void CharacterService::OnCharacterSpawn(const CharacterSpawnRequest& acMessage) 
     auto& interpolationComponent = InterpolationSystem::Setup(m_world, *entity);
     interpolationComponent.Position = acMessage.Position;
 
-    AnimationSystem::Setup(m_world, *entity);
+    SetUpReplay(m_world, *entity, pActor, cJustSwitchedOn);
     MarkForeignGraph(m_world, *entity, pActor, acMessage.BaseId);
 
     m_world.emplace_or_replace<WaitingFor3D>(*entity, acMessage);
@@ -2431,12 +2720,20 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
 
     for (const auto& [serverId, update] : acMessage.Updates)
     {
-        const auto itor = Utils::FindById<RemoteComponent>(view, serverId);
+        const auto cActorEntity = Utils::FindById<RemoteComponent>(view, serverId);
 
-        if (!itor)
+        if (!cActorEntity)
+        {
+#ifdef SKYRIMVR
+            // For an NPC this game runs, only the bones of another player who holds it come here (the server's RelayHeldBones).
+            const auto ownView = m_world.view<LocalComponent, FormIdComponent>();
+            if (const auto cOwnEntity = Utils::FindById<LocalComponent>(ownView, serverId))
+                HeldElsewhere::NoteBones(Cast<Actor>(TESForm::GetById(ownView.get<FormIdComponent>(*cOwnEntity).Id)), serverId, acMessage.Tick, update.UpdatedVRPose);
+#endif
             continue;
+        }
 
-        auto& interpolationComponent = view.get<InterpolationComponent>(*itor);
+        auto& interpolationComponent = view.get<InterpolationComponent>(*cActorEntity);
         const auto& movement = update.UpdatedMovement;
 
         InterpolationComponent::TimePoint point;
@@ -2447,7 +2744,7 @@ void CharacterService::OnReferencesMoveRequest(const ServerReferencesMoveRequest
         point.Direction = movement.Direction;
         point.VRPoseData = update.UpdatedVRPose;
 #ifdef SKYRIMVR
-        VRBodySync::NoteReceivedPose(view.get<RemoteComponent>(*itor).CachedRefId, acMessage.Tick, update.UpdatedVRPose);
+        VRBodySync::NoteReceivedPose(view.get<RemoteComponent>(*cActorEntity).CachedRefId, acMessage.Tick, update.UpdatedVRPose);
 #endif
 
         InterpolationSystem::AddPoint(interpolationComponent, point, m_transport.GetMessageReceiveTime());
@@ -2460,12 +2757,12 @@ void CharacterService::OnNotifyActionEvents(const NotifyActionEvents& acMessage)
 
     for (const auto& [serverId, actions] : acMessage.Actions)
     {
-        const auto itor = Utils::FindById<RemoteComponent>(view, serverId);
+        const auto cActorEntity = Utils::FindById<RemoteComponent>(view, serverId);
 
-        if (!itor)
+        if (!cActorEntity)
             continue;
 
-        auto& animationComponent = view.get<RemoteAnimationComponent>(*itor);
+        auto& animationComponent = view.get<RemoteAnimationComponent>(*cActorEntity);
 
         // Each action plays once the actor's playback reaches its tick, in step with its movement.
         for (const auto& action : actions)
@@ -2474,21 +2771,29 @@ void CharacterService::OnNotifyActionEvents(const NotifyActionEvents& acMessage)
         }
 
         // Bounds the replay queue: an actor plays one action a frame, so an unbounded queue falls minutes behind.
-        if (const auto* pFormId = m_world.try_get<FormIdComponent>(*itor))
+        if (const auto* pFormId = m_world.try_get<FormIdComponent>(*cActorEntity))
             AnimationSystem::TrimBacklog(animationComponent, pFormId->Id);
         else
             AnimationSystem::TrimBacklog(animationComponent, 0);
     }
 }
 
+/**
+ * Keep an action this game's actor performed, to send with its next movement, or before the actor has its animation component, in its early buffer.
+ *
+ * @param acActionEvent The action, with its moment on the server's clock.
+ */
 void CharacterService::OnActionEvent(const ActionEvent& acActionEvent) const noexcept
 {
     auto view = m_world.view<LocalAnimationComponent, FormIdComponent>();
-    const auto itor = Utils::FindByFormId(view, acActionEvent.ActorId);
+    const auto cActorEntity = Utils::FindByFormId(view, acActionEvent.ActorId);
 
-    if (itor)
+    if (cActorEntity)
     {
-        auto& localComponent = view.get<LocalAnimationComponent>(*itor);
+        // The sync audit follows a fight's actions: each copy in the other games must play them too.
+        // Only an actor this game runs and sends: one still buffered before its owner is known may go to another game.
+        FightAudit::NoteOwnAction(acActionEvent);
+        auto& localComponent = view.get<LocalAnimationComponent>(*cActorEntity);
 
         localComponent.Append(acActionEvent);
     }
@@ -2497,11 +2802,14 @@ void CharacterService::OnActionEvent(const ActionEvent& acActionEvent) const noe
         // A `LocalAnimationComponent` is not attached yet, but the actor already exists and is running animations
 
         auto view = m_world.view<FormIdComponent, EarlyAnimationBufferComponent>();
-        const auto itor = Utils::FindByFormId(view, acActionEvent.ActorId);
+        const auto cEarlyBufferEntity = Utils::FindByFormId(view, acActionEvent.ActorId);
 
-        if (itor)
+        if (cEarlyBufferEntity)
         {
-            view.get<EarlyAnimationBufferComponent>(*itor).Actions.push_back(acActionEvent);
+            auto& earlyActions = view.get<EarlyAnimationBufferComponent>(*cEarlyBufferEntity).Actions;
+            // The one OnActorAdded took from the actor can still have been on its way here.
+            if (earlyActions.empty() || earlyActions.back() != acActionEvent)
+                earlyActions.push_back(acActionEvent);
         }
     }
 }
@@ -2513,16 +2821,16 @@ void CharacterService::OnFactionsChanges(const NotifyFactionsChanges& acEvent) c
 
     for (const auto& [id, factions] : acEvent.Changes)
     {
-        const auto itor = Utils::FindById<RemoteComponent>(view, id);
+        const auto cActorEntity = Utils::FindById<RemoteComponent>(view, id);
 
-        if (!itor)
+        if (!cActorEntity)
             continue;
 
-        auto* const pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(*itor).Id));
+        auto* const pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(*cActorEntity).Id));
         if (!pActor)
             continue;
 
-        if (auto* pCache = m_world.try_get<CacheComponent>(*itor))
+        if (auto* pCache = m_world.try_get<CacheComponent>(*cActorEntity))
             pCache->FactionsContent = factions;
 
         pActor->SetFactions(factions);
@@ -2623,7 +2931,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
             else if (cachedRefId != 0)
                 m_world.emplace<RemoteComponent>(cEntity, acMessage.ServerId, cachedRefId, acMessage.OwnershipEpoch);
             if (auto* pRemoteComponent = m_world.try_get<RemoteComponent>(cEntity))
-                pRemoteComponent->DeadAtOwner = acMessage.CurrentActorData.IsDead;
+                DeadAtOwner::Set(*pRemoteComponent, pActor, acMessage.CurrentActorData.IsDead);
 
             spdlog::warn("Declined ownership of actor {:X} at epoch {} because the actor is not ready", acMessage.ServerId, acMessage.OwnershipEpoch);
             DeclineOwnership(acMessage.ServerId, acMessage.OwnershipEpoch);
@@ -2632,6 +2940,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
 
         Takeover::NoteGainedMoving(pActor, m_world.try_get<InterpolationComponent>(cEntity));
         Takeover::LogGain(pActor, m_world.try_get<InterpolationComponent>(cEntity));
+        Takeover::NoteGainedInFurniture(pActor, m_world.try_get<InterpolationComponent>(cEntity));
 
         // Reconcile while hooks still treat the actor as remote/non-authoritative.
         pActor->GetExtension()->SetRemote(true);
@@ -2660,7 +2969,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
             spdlog::info("Hand-off of {:X} (server id {:X}) taken on the copy standing in for reference {:X} here", pActor->formID, acMessage.ServerId, standInFor);
         m_world.GetCombatService().CarryOnFight(pActor, acMessage.ServerId, acMessage.CombatTarget);
         if (cMyFollower)
-            SendInventoryDifference(pActor, acMessage.ServerId, acMessage.OwnershipEpoch, acMessage.CurrentActorData.InitialInventory);
+            ServerInventory::SendDifference(m_transport, pActor, acMessage.ServerId, acMessage.OwnershipEpoch, acMessage.CurrentActorData.InitialInventory);
 
         // Asked for after this player's killing blow (ClaimForKillingBlow): it dies here, with this player as the killer.
         if (const auto blow = m_killingBlows.find(acMessage.ServerId); blow != m_killingBlows.end())
@@ -2670,7 +2979,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
             if (cInTime && !pActor->IsDead())
             {
                 pActor->Kill(PlayerCharacter::Get());
-                spdlog::info("KillingBlow: {:X} (server id {:X}) killed here by this player, its killer (now dead: {})", pActor->formID, acMessage.ServerId, pActor->IsDead());
+                spdlog::info("KillingBlow: {:X} (server id {:X}) is killed here by this player, its killer", pActor->formID, acMessage.ServerId);
             }
             else
                 spdlog::info("KillingBlow: {:X} (server id {:X}) came too late or already dead; kept as it is", pActor->formID, acMessage.ServerId);
@@ -2688,8 +2997,15 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         return;
     }
 
+    // TEMPORARY: a seated NPC's state as this game gives it up.
+    if (m_world.all_of<LocalComponent>(cEntity))
+        Takeover::LogBecomingCopy(pActor, "given to another game");
     if (pActor)
         pActor->GetExtension()->SetRemote(true);
+
+    // An NPC this game ran keeps the walk its AI had it in; its new owner's stop never reaches this game.
+    if (pActor && pActor->GetNiNode() && m_world.all_of<LocalComponent>(cEntity))
+        InterpolationSystem::WatchLostStride(pActor);
 
     m_world.remove<LocalAnimationComponent, LocalComponent>(cEntity);
 
@@ -2713,7 +3029,7 @@ void CharacterService::OnOwnershipTransfer(const NotifyOwnershipTransfer& acMess
         pRemoteComponent->OwnershipEpoch = acMessage.OwnershipEpoch;
     }
     if (auto* pRemoteComponent = m_world.try_get<RemoteComponent>(cEntity))
-        pRemoteComponent->DeadAtOwner = acMessage.CurrentActorData.IsDead;
+        DeadAtOwner::Set(*pRemoteComponent, pActor, acMessage.CurrentActorData.IsDead);
 
     // This player's own follower given to somebody else (the server does that during a loading screen): her gear here is kept.
     const bool cMyFollower = pActor && pActor->IsPlayerFollower();
@@ -2866,13 +3182,16 @@ void CharacterService::RunReleasedGhosts() const noexcept
     const auto view = m_world.view<FormIdComponent>();
     for (const uint32_t cFormId : released)
     {
-        if (const auto itor = Utils::FindByFormId(view, cFormId))
-            ProcessNewEntity(*itor);
+        if (const auto cGhostEntity = Utils::FindByFormId(view, cFormId))
+            ProcessNewEntity(*cGhostEntity);
     }
 }
 
 void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage) const noexcept
 {
+    if (acMessage.Gone)
+        s_droppedCopies.erase(acMessage.ServerId);
+
     // The follower that kept this player's own one hidden is gone, or may no longer be another player's.
     // Announced again, it is hidden again if she still is.
     if (const auto hidden = s_hiddenFollowers.find(acMessage.ServerId); hidden != s_hiddenFollowers.end())
@@ -2897,21 +3216,26 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
 
         // If it stands here unannounced, it is announced now.
         const auto formView = m_world.view<FormIdComponent>();
-        if (const auto itor = Utils::FindByFormId(formView, cOwnId))
-            ProcessNewEntity(*itor);
+        if (const auto cOwnEntity = Utils::FindByFormId(formView, cOwnId))
+            ProcessNewEntity(*cOwnEntity);
     }
+
+    // The leader's actor for a quest alias deleted by its game: this game's own, hidden behind it, stays off as its quest left it.
+    if (acMessage.Gone)
+        if (const uint32_t cGhost = QuestTwins::GhostLeftOffWhenGone(acMessage.ServerId, acMessage.DeletedByOwner))
+            LeaveGhostOff(cGhost);
 
     // A character the leader switched off leaves the server while its owner still runs it.
     // Its owner lets go of it here, so that the actor can be announced again when it is switched back on.
     if (acMessage.Gone)
     {
         const auto localView = m_world.view<LocalComponent>();
-        const auto localIt = Utils::FindById<LocalComponent>(localView, acMessage.ServerId);
-        if (localIt)
+        const auto cLocalEntity = Utils::FindById<LocalComponent>(localView, acMessage.ServerId);
+        if (cLocalEntity)
         {
-            const auto* pFormId = m_world.try_get<FormIdComponent>(*localIt);
+            const auto* pFormId = m_world.try_get<FormIdComponent>(*cLocalEntity);
             const uint32_t cFormId = pFormId ? pFormId->Id : 0;
-            m_world.remove<LocalAnimationComponent, LocalComponent>(*localIt);
+            m_world.remove<LocalAnimationComponent, LocalComponent>(*cLocalEntity);
             // A copy of ours that this game ran is nothing to announce again: it goes, and a reference it stood in for comes back.
             if (cFormId && CopyRegistry::IsOwnCopy(cFormId))
             {
@@ -2924,18 +3248,18 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
 
     auto view = m_world.view<RemoteComponent>();
 
-    const auto itor = Utils::FindById<RemoteComponent>(view, acMessage.ServerId);
+    const auto cRemoteEntity = Utils::FindById<RemoteComponent>(view, acMessage.ServerId);
 
-    if (itor)
+    if (cRemoteEntity)
     {
-        const entt::entity cEntity = *itor;
+        const entt::entity cEntity = *cRemoteEntity;
 
         // A copy whose 3D has not loaded yet has no FormIdComponent; the spawn put its id on the RemoteComponent.
         // Left behind, it would be taken for an actor of this game's own, and stay without its gear.
-        const auto& cRemote = view.get<RemoteComponent>(*itor);
+        const auto& cRemote = view.get<RemoteComponent>(*cRemoteEntity);
         const bool cDeadAtOwner = cRemote.DeadAtOwner;
         uint32_t formId = 0;
-        if (const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(*itor))
+        if (const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(*cRemoteEntity))
             formId = pFormIdComponent->Id;
         else if (Actor* pCopy = Cast<Actor>(TESForm::GetById(cRemote.CachedRefId)); pCopy && pCopy->IsTemporary() &&
                  (!cRemote.CachedBaseId || (pCopy->baseForm && pCopy->baseForm->formID == cRemote.CachedBaseId)))
@@ -2944,7 +3268,7 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
             spdlog::info("Removed before loading: server character {:X} is gone before its copy {:X} loaded; the copy goes too", acMessage.ServerId, formId);
         }
         // Its copy is gone already, and with it what would have told which reference it hid.
-        else if (const auto* pWaiting = m_world.try_get<WaitingFor3D>(*itor); pWaiting && pWaiting->SpawnRequest.FormId != GameId{})
+        else if (const auto* pWaiting = m_world.try_get<WaitingFor3D>(*cRemoteEntity); pWaiting && pWaiting->SpawnRequest.FormId != GameId{})
         {
             const uint32_t cRefId = m_world.GetModSystem().GetGameId(pWaiting->SpawnRequest.FormId);
             if (CopyRegistry::ForgetGhost(cRefId))
@@ -3011,27 +3335,19 @@ void CharacterService::OnRemoveCharacter(const NotifyRemoveCharacter& acMessage)
 void CharacterService::OnNotifyRespawn(const NotifyRespawn& acMessage) const noexcept
 {
     auto view = m_world.view<FormIdComponent, RemoteComponent>();
-    const auto entityIt = Utils::FindById<RemoteComponent>(view, acMessage.ActorId);
+    const auto cActorEntity = Utils::FindById<RemoteComponent>(view, acMessage.ActorId);
 
-    if (!entityIt)
+    if (!cActorEntity)
     {
         spdlog::error("Actor to respawn not found in: {:X}", acMessage.ActorId);
         return;
     }
 
-    const auto cId = *entityIt;
+    const auto cId = *cActorEntity;
 
     auto& formIdComponent = view.get<FormIdComponent>(cId);
 
-    CancelServerAssignment(*entityIt, formIdComponent.Id, Cast<Actor>(TESForm::GetById(formIdComponent.Id)));
-
-    m_world.remove<EarlyAnimationBufferComponent>(cId);
-
-    if (m_world.all_of<FormIdComponent>(cId))
-        m_world.remove<FormIdComponent>(cId);
-
-    if (m_world.orphan(cId))
-        m_world.destroy(cId);
+    StopTracking(cId, formIdComponent.Id, Cast<Actor>(TESForm::GetById(formIdComponent.Id)), false);
 
     RequestRespawn request;
     request.ActorId = acMessage.ActorId;
@@ -3043,16 +3359,16 @@ void CharacterService::OnBeastFormChange(const BeastFormChangeEvent& acEvent) co
 {
     auto view = m_world.view<FormIdComponent>();
 
-    const auto it = Utils::FindByFormId(view, 0x14);
+    const auto cPlayerEntity = Utils::FindByFormId(view, 0x14);
 
     // The player's entity may not exist yet, or may already be torn down.
-    if (!it)
+    if (!cPlayerEntity)
     {
         spdlog::warn("{}: the player has no entity right now; beast form change not sent", __FUNCTION__);
         return;
     }
 
-    std::optional<uint32_t> serverIdRes = Utils::GetServerId(*it);
+    std::optional<uint32_t> serverIdRes = Utils::GetServerId(*cPlayerEntity);
     if (!serverIdRes.has_value())
     {
         spdlog::error("{}: failed to find server id", __FUNCTION__);
@@ -3088,28 +3404,28 @@ void CharacterService::OnMountEvent(const MountEvent& acEvent) const noexcept
 {
     auto view = m_world.view<FormIdComponent>();
 
-    const auto riderIt = Utils::FindByFormId(view, acEvent.RiderID);
+    const auto cRiderLookup = Utils::FindByFormId(view, acEvent.RiderID);
 
-    if (!riderIt)
+    if (!cRiderLookup)
     {
         spdlog::warn("Rider not found, form id: {:X}", acEvent.RiderID);
         return;
     }
 
-    const entt::entity cRiderEntity = *riderIt;
+    const entt::entity cRiderEntity = *cRiderLookup;
     const auto* pRiderLocalComponent = m_world.try_get<LocalComponent>(cRiderEntity);
     if (!pRiderLocalComponent)
         return;
 
-    const auto mountIt = Utils::FindByFormId(view, acEvent.MountID);
+    const auto cMountLookup = Utils::FindByFormId(view, acEvent.MountID);
 
-    if (!mountIt)
+    if (!cMountLookup)
     {
         spdlog::warn("Mount not found, form id: {:X}", acEvent.MountID);
         return;
     }
 
-    const entt::entity cMountEntity = *mountIt;
+    const entt::entity cMountEntity = *cMountLookup;
 
     uint32_t mountServerId = 0;
     uint32_t mountOwnershipEpoch = 0;
@@ -3139,28 +3455,28 @@ void CharacterService::OnNotifyMount(const NotifyMount& acMessage) const noexcep
 {
     auto remoteView = m_world.view<RemoteComponent, FormIdComponent>();
 
-    const auto riderIt = Utils::FindById<RemoteComponent>(remoteView, acMessage.RiderId);
+    const auto cRiderEntity = Utils::FindById<RemoteComponent>(remoteView, acMessage.RiderId);
 
-    if (!riderIt)
+    if (!cRiderEntity)
     {
         spdlog::warn("Rider with remote id {:X} not found.", acMessage.RiderId);
         return;
     }
 
-    auto& riderFormIdComponent = remoteView.get<FormIdComponent>(*riderIt);
+    auto& riderFormIdComponent = remoteView.get<FormIdComponent>(*cRiderEntity);
     TESForm* pRiderForm = TESForm::GetById(riderFormIdComponent.Id);
     Actor* pRider = Cast<Actor>(pRiderForm);
     if (!pRider)
         return;
 
-    const auto mountIt = Utils::FindById<RemoteComponent>(remoteView, acMessage.MountId);
-    if (!mountIt)
+    const auto cMountEntity = Utils::FindById<RemoteComponent>(remoteView, acMessage.MountId);
+    if (!cMountEntity)
     {
         spdlog::warn("Cannot apply mount update because mount {:X} is unavailable", acMessage.MountId);
         return;
     }
 
-    const auto& mountFormIdComponent = remoteView.get<FormIdComponent>(*mountIt);
+    const auto& mountFormIdComponent = remoteView.get<FormIdComponent>(*cMountEntity);
     Actor* pMount = Cast<Actor>(TESForm::GetById(mountFormIdComponent.Id));
     if (!pMount)
         return;
@@ -3178,12 +3494,12 @@ void CharacterService::OnInitPackageEvent(const InitPackageEvent& acEvent) const
 
     auto view = m_world.view<FormIdComponent>();
 
-    const auto actorIt = Utils::FindByFormId(view, acEvent.ActorId);
+    const auto cActorLookup = Utils::FindByFormId(view, acEvent.ActorId);
 
-    if (!actorIt)
+    if (!cActorLookup)
         return;
 
-    const entt::entity cActorEntity = *actorIt;
+    const entt::entity cActorEntity = *cActorLookup;
 
     std::optional<uint32_t> actorServerIdRes = Utils::GetServerId(cActorEntity);
     if (!actorServerIdRes.has_value())
@@ -3203,18 +3519,20 @@ void CharacterService::OnInitPackageEvent(const InitPackageEvent& acEvent) const
 void CharacterService::OnNotifyNewPackage(const NotifyNewPackage& acMessage) const noexcept
 {
     auto remoteView = m_world.view<RemoteComponent, FormIdComponent>();
-    const auto remoteIt = Utils::FindById<RemoteComponent>(remoteView, acMessage.ActorId);
+    const auto cActorEntity = Utils::FindById<RemoteComponent>(remoteView, acMessage.ActorId);
 
-    if (!remoteIt)
+    if (!cActorEntity)
     {
         spdlog::warn("Actor for package with remote id {:X} not found.", acMessage.ActorId);
         return;
     }
 
-    auto formIdComponent = remoteView.get<FormIdComponent>(*remoteIt);
+    auto formIdComponent = remoteView.get<FormIdComponent>(*cActorEntity);
 
     const TESForm* pForm = TESForm::GetById(formIdComponent.Id);
     Actor* pActor = Cast<Actor>(pForm);
+    if (!pActor)
+        return;
 
     const uint32_t cPackageFormId = World::Get().GetModSystem().GetGameId(acMessage.PackageId);
     const TESForm* pPackageForm = TESForm::GetById(cPackageFormId);
@@ -3305,6 +3623,13 @@ void CharacterService::OnNotifyDialogue(const NotifyDialogue& acMessage) noexcep
     s_sceneLines.erase(acMessage.ServerId);
     if (IsLineVoicedByLocalScene(pActor, acMessage.SceneId, acMessage.ScenePhase))
     {
+        if (SceneLines::IsLaterSentence(acMessage.SoundFilename.c_str()))
+        {
+            spdlog::info("Dialogue: {:X} (server id {:X}) says {} in scene {:X} (sender's phase {}); a copy says only a line's first sentence by itself, so the sender's plays",
+                         pActor->formID, acMessage.ServerId, acMessage.SoundFilename.c_str(), pActor->GetCurrentScene()->formID, acMessage.ScenePhase);
+            SayOnCopy(pActor, acMessage.ServerId, acMessage.SoundFilename);
+            return;
+        }
         spdlog::info("Dialogue: {:X} (server id {:X}) says {} in scene {:X} (sender's phase {}), which plays here too; the local line is kept", pActor->formID,
                      acMessage.ServerId, acMessage.SoundFilename.c_str(), pActor->GetCurrentScene()->formID, acMessage.ScenePhase);
         s_sceneLines[acMessage.ServerId] = SceneLine{acMessage.SoundFilename, pActor->GetCurrentScene()->formID, std::chrono::steady_clock::now()};
@@ -3321,6 +3646,8 @@ void CharacterService::OnNotifyDialogue(const NotifyDialogue& acMessage) noexcep
     // The game refuses an actor too far to hear every time, so one past a cell away is not asked again.
     constexpr float cVoiceReach = 4096.f;
     const bool cWaits = !cStarted && cDistance < cVoiceReach;
+    if (!cStarted && !cWaits)
+        SpeechAudit::NoteLine(pActor->formID, acMessage.SoundFilename.c_str(), SpeechAudit::kNotHeardHere);
     if (cWaits)
         s_pendingLines[acMessage.ServerId] = PendingLine{acMessage.SoundFilename, acMessage.SceneId, acMessage.ScenePhase, std::chrono::steady_clock::now()};
 
@@ -3421,17 +3748,52 @@ void CharacterService::OnNotifyActorTeleport(const NotifyActorTeleport& acMessag
                      acMessage.CellId.BaseId, acMessage.Position);
 }
 
+/**
+ * As party leader, take up every actor this game has: another game's are asked for as they come near (ProcessNewEntity).
+ */
+void CharacterService::ClaimAllActors() const noexcept
+{
+    auto view = m_world.view<FormIdComponent>(entt::exclude<ObjectComponent>);
+    Vector<entt::entity> entities(view.begin(), view.end());
+
+    for (auto entity : entities)
+        ProcessNewEntity(entity);
+}
+
+/**
+ * A party joined as its leader takes over the actors around this player.
+ *
+ * @param acEvent The party joined.
+ */
 void CharacterService::OnPartyJoinedEvent(const PartyJoinedEvent& acEvent) noexcept
 {
-    // Takes ownership of all actors
     if (acEvent.IsLeader)
-    {
-        auto view = m_world.view<FormIdComponent>(entt::exclude<ObjectComponent>);
-        Vector<entt::entity> entities(view.begin(), view.end());
+        ClaimAllActors();
+}
 
-        for (auto entity : entities)
-            ProcessNewEntity(entity);
-    }
+/**
+ * A lead that passed to this player takes over the actors around them, as joining as leader does.
+ * The claims wait kLeadTakeoverAfter: a leader who left has its actors handed on after the news of the new lead, and a claim made before is refused.
+ *
+ * @param acEvent The lead passing to another player.
+ */
+void CharacterService::OnPartyLeadChanged(const PartyLeadChangedEvent& acEvent) noexcept
+{
+    m_claimAllAt = acEvent.IsLeader ? std::chrono::steady_clock::now() + kLeadTakeoverAfter : std::chrono::steady_clock::time_point{};
+}
+
+/**
+ * Claim the actors around this player once a lead taken over is due (OnPartyLeadChanged), and this player still leads.
+ */
+void CharacterService::RunLeadTakeover() noexcept
+{
+    if (m_claimAllAt == std::chrono::steady_clock::time_point{} || std::chrono::steady_clock::now() < m_claimAllAt)
+        return;
+    m_claimAllAt = {};
+    if (!m_world.GetPartyService().IsLeader())
+        return;
+    spdlog::info("Lead taken over: taking up the actors around this player");
+    ClaimAllActors();
 }
 
 bool CharacterService::MoveActor(const Actor* apActor, const GameId& acWorldSpaceId, const GameId& acCellId, const Vector3_NetQuantize& acPosition) const noexcept
@@ -3470,13 +3832,27 @@ bool CharacterService::MoveActor(const Actor* apActor, const GameId& acWorldSpac
 // Taken at any distance, an NPC at the edge of both games' loaded areas went back and forth: claimed here, given up as it left this game's area, announced again by the other.
 constexpr float cLeaderClaimDistance = 6000.f;
 
-// A placed NPC alive at its owner: a temporary actor is not the same one in another game, and a body stays with its owner.
+/**
+ * Check whether the party leader's game may take an NPC another game runs.
+ * A temporary actor is not the same one in another game, a mount goes with its rider, and a body stays with its owner.
+ *
+ * @param apActor The NPC.
+ * @param acRemote Its copy's remote component here.
+ * @return True for a placed NPC that is not a mount and is alive at its owner.
+ */
 static bool IsLeaderClaimable(const Actor* apActor, const RemoteComponent& acRemote) noexcept
 {
     return !apActor->IsTemporary() && !apActor->IsMount() && !apActor->IsDead() && !acRemote.DeadAtOwner;
 }
 
-// Measured where its owner last reported it, which can be far from where this game's reference was.
+/**
+ * Check whether an NPC is near this game's player, for the leader's claim.
+ * It is measured where its owner last reported it, which can be far from where this game's reference was.
+ *
+ * @param apActor The NPC.
+ * @param apInterpolation Its playback of its owner's reports, if it has one.
+ * @return True within cLeaderClaimDistance in the player's worldspace, or in the player's own cell indoors.
+ */
 static bool IsNearLocalPlayer(const Actor* apActor, const InterpolationComponent* apInterpolation) noexcept
 {
     const PlayerCharacter* pPlayer = PlayerCharacter::Get();
@@ -3496,15 +3872,122 @@ static bool IsNearLocalPlayer(const Actor* apActor, const InterpolationComponent
     return glm::distance(position, glm::vec3(pPlayer->position)) <= cLeaderClaimDistance;
 }
 
+/**
+ * Check whether an actor is a horse that draws a cart: the game gives these a race of their own.
+ *
+ * @param apActor The actor.
+ * @return True for CartHorseRace.
+ */
+static bool IsCartHorse(const Actor* apActor) noexcept
+{
+    constexpr uint32_t cCartHorseRace = 0xDE505;
+    const auto* pRace = reinterpret_cast<const TESForm*>(apActor->race); // TESRace derives from TESForm first
+    return pRace && pRace->formID == cCartHorseRace;
+}
+
+/**
+ * Find out whether an NPC is on a ride in its owner's game (RiderClaimRule).
+ *
+ * @param apActor The NPC.
+ * @param apInterpolation Its playback of its owner's reports, if it has one.
+ * @param aHasRidden Whether it was found on a ride before, with its claim still waiting for that.
+ * @return Whether it is on a ride, or that this is not known yet.
+ */
+static RiderClaimRule::Ride RideAtOwner(Actor* apActor, const InterpolationComponent* apInterpolation, const bool aHasRidden) noexcept
+{
+    RiderClaimRule::Seen seen;
+    seen.HasRidden = aHasRidden;
+    seen.SitSleepState = apActor->actorState.SitSleepState();
+    static BSFixedString s_onHorse("bIsRiding");
+    apActor->animationGraphHolder.GetVariableBool(&s_onHorse, &seen.OnHorse);
+    seen.CartHorse = IsCartHorse(apActor);
+    // A speed takes two reports; a copy's first seconds have none.
+    if (apInterpolation && apInterpolation->TimePoints.size() >= 2)
+        seen.OwnerSpeed = InterpolationSystem::ReportedSpeed(apActor->formID, *apInterpolation);
+    return RiderClaimRule::RideOf(seen);
+}
+
+/**
+ * Decide whether the leader's claim on an NPC waits because it rides in its owner's game, or draws a cart there, or may do so.
+ * Taken over on its ride, an NPC loses the seat and a cart horse stops, so it is asked for once it has been off the seat, or has stood, for RiderClaimRule::kOffSeatBeforeClaim.
+ * The start and the end of a ride's wait are logged.
+ *
+ * @param apActor The NPC.
+ * @param apInterpolation Its playback of its owner's reports, if it has one.
+ * @param aRemote Its copy's remote component here.
+ * @return True when the claim waits.
+ */
+static bool ClaimWaitsForRider(Actor* apActor, const InterpolationComponent* apInterpolation, RemoteComponent& aRemote) noexcept
+{
+    const auto cNow = std::chrono::steady_clock::now();
+    const bool cHasRidden = aRemote.LastRodeAt != std::chrono::steady_clock::time_point{};
+    const RiderClaimRule::Ride cRide = RideAtOwner(apActor, apInterpolation, cHasRidden);
+    if (cRide == RiderClaimRule::Ride::NotKnown)
+        return true;
+
+    if (cRide == RiderClaimRule::Ride::OnOne)
+    {
+        if (!cHasRidden && IsCartHorse(apActor))
+            spdlog::info("LeaderClaim: cart horse {:X} (server id {:X}) is another game's; not asked for until it has stood for {} s", apActor->formID, aRemote.Id,
+                         RiderClaimRule::kOffSeatBeforeClaim.count());
+        else if (!cHasRidden)
+            spdlog::info("LeaderClaim: actor {:X} (server id {:X}) rides in its owner's game (sit/sleep state {}); not asked for until it has been off its seat for {} s",
+                         apActor->formID, aRemote.Id, apActor->actorState.SitSleepState(), RiderClaimRule::kOffSeatBeforeClaim.count());
+        aRemote.LastRodeAt = cNow;
+        return true;
+    }
+
+    if (cNow - aRemote.LastRodeAt < RiderClaimRule::kOffSeatBeforeClaim)
+        return true;
+
+    if (cHasRidden)
+    {
+        spdlog::info("LeaderClaim: actor {:X} (server id {:X}) has {} for {} s; asked for now", apActor->formID, aRemote.Id, IsCartHorse(apActor) ? "stood" : "been off its seat",
+                     RiderClaimRule::kOffSeatBeforeClaim.count());
+        aRemote.LastRodeAt = {};
+    }
+    return false;
+}
+
+/**
+ * Check whether this game came into the place it is in, or to the server, less than 10 s ago; to be called on every update.
+ * It is still bringing actors in then, and the server holds its claims back for as long (CharacterService::HoldUntilSettled there).
+ *
+ * @param aOnline Whether this game is connected.
+ * @return True until 10 s after the last loading screen and the connection.
+ */
+static bool HasJustArrived(const bool aOnline) noexcept
+{
+    constexpr auto cSettleTime = 10s;
+    static std::chrono::steady_clock::time_point s_arrivedAt{};
+    static uint32_t s_loadingScreens = 0;
+
+    // This update may not run while a loading screen shows, so one the game queued since the last update counts too.
+    const uint32_t cLoadingScreens = UI::LoadingScreensQueued();
+    const auto cNow = std::chrono::steady_clock::now();
+    if (!aOnline || cLoadingScreens != s_loadingScreens || GameScreens::IsLoading())
+        s_arrivedAt = cNow;
+    s_loadingScreens = cLoadingScreens;
+    return cNow - s_arrivedAt < cSettleTime;
+}
+
+/**
+ * As party leader, look once a second for the copies to ask for (ClaimWhenNear): each once it has its 3D, is near this player and has not ridden for a while.
+ * One that came far from this player is asked for when it comes near; one riding in its owner's game or drawing a cart there, once that has ended (RiderClaimRule).
+ * None is asked for right after an arrival: the server would grant it 10 s later, when the NPC may have got on a ride.
+ */
 void CharacterService::RunLeaderClaims() const noexcept
 {
+    const bool cOnline = m_transport.IsOnline();
+    const bool cJustArrived = HasJustArrived(cOnline);
+
     static std::chrono::steady_clock::time_point s_nextCheck{};
     const auto cNow = std::chrono::steady_clock::now();
     if (cNow < s_nextCheck)
         return;
     s_nextCheck = cNow + std::chrono::seconds(1);
 
-    if (!m_transport.IsOnline() || !m_world.GetPartyService().IsLeader())
+    if (!cOnline || cJustArrived || !m_world.GetPartyService().IsLeader())
         return;
 
     auto view = m_world.view<FormIdComponent, RemoteComponent>(entt::exclude<WaitingFor3D>);
@@ -3515,7 +3998,11 @@ void CharacterService::RunLeaderClaims() const noexcept
             continue;
 
         Actor* pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(cEntity).Id));
-        if (!pActor || pActor->IsDisabled() || !pActor->GetNiNode() || !IsLeaderClaimable(pActor, remoteComponent) || !IsNearLocalPlayer(pActor, m_world.try_get<InterpolationComponent>(cEntity)))
+        const auto* pInterpolation = m_world.try_get<InterpolationComponent>(cEntity);
+        if (!pActor || pActor->IsDisabled() || !pActor->GetNiNode() || !IsLeaderClaimable(pActor, remoteComponent) || !IsNearLocalPlayer(pActor, pInterpolation))
+            continue;
+
+        if (ClaimWaitsForRider(pActor, pInterpolation, remoteComponent))
             continue;
 
         // One try, as on arrival: a claim refused here is not repeated every second.
@@ -3525,6 +4012,13 @@ void CharacterService::RunLeaderClaims() const noexcept
     }
 }
 
+/**
+ * Bring an actor this game now has into the shared world.
+ * Another game's: as party leader, it is asked for once it is near this player and not riding (RunLeaderClaims); this player's own follower at once.
+ * This game's own: announced to the server, unless it is a ghost, a removed copy or one given to another player.
+ *
+ * @param aEntity The actor's entity.
+ */
 void CharacterService::ProcessNewEntity(entt::entity aEntity) const noexcept
 {
     if (!m_transport.IsOnline())
@@ -3560,7 +4054,7 @@ void CharacterService::ProcessNewEntity(entt::entity aEntity) const noexcept
         if (m_world.GetPartyService().IsLeader() && IsLeaderClaimable(pActor, *pRemoteComponent))
         {
             // A player's own follower is claimed at any distance, as before: the server decides that claim by its follower rules.
-            if (pActor->IsPlayerFollower() || IsNearLocalPlayer(pActor, m_world.try_get<InterpolationComponent>(aEntity)))
+            if (pActor->IsPlayerFollower())
             {
                 pRemoteComponent->ClaimWhenNear = false;
                 spdlog::info("Sending ownership claim for actor {:X} with server id {:X}", pActor->formID, pRemoteComponent->Id);
@@ -3570,7 +4064,7 @@ void CharacterService::ProcessNewEntity(entt::entity aEntity) const noexcept
             }
 
             pRemoteComponent->ClaimWhenNear = true;
-            spdlog::info("New entity remotely managed, form id: {:X}, server id: {:X}; farther than {:.0f} units from this player, claimed if it comes nearer", pActor->formID,
+            spdlog::info("New entity remotely managed, form id: {:X}, server id: {:X}; asked for once it is within {:.0f} units of this player and not riding", pActor->formID,
                          pRemoteComponent->Id, cLeaderClaimDistance);
             return;
         }
@@ -3630,13 +4124,14 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     if (!pNpc)
         return;
 
-    // Switched on here by the leader's game a moment ago: that game announces it, and this one's actor becomes its copy.
+    // Switched on here a moment ago: the leader's game announces it, and this one's actor becomes its copy.
     // Announced from here first, it stood where this game had it, not where the leader's plugin put it, and was this game's.
     if (WaitsForLeader(pActor, m_world.GetPartyService().IsLeader()))
     {
         if (std::find(s_notAnnounced.begin(), s_notAnnounced.end(), aEntity) == s_notAnnounced.end())
             s_notAnnounced.push_back(aEntity);
-        spdlog::info("Actor {:X} was switched on by the leader's game; waiting up to {} s for its character before announcing it here", pActor->formID,
+        spdlog::info("Actor {:X} was switched on by {}; waiting up to {} s for its character before announcing it here", pActor->formID,
+                     s_switchedOn[pActor->formID].ByLeadersGame ? "the leader's game" : "this game's own script with the leader here",
                      std::chrono::duration_cast<std::chrono::seconds>(cWaitForLeader).count());
         return;
     }
@@ -3746,6 +4241,8 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
         spdlog::info("No leveled pick recoverable for temp base {:X} (actor {:X}), identity sync unavailable", pNpc->formID, pActor->formID);
     }
 
+    message.QuestAlias = QuestTwins::KeyOf(m_world, pActor);
+
     if (pNpc->IsTemporary())
         pNpc = pNpc->GetTemplateBase();
 
@@ -3776,8 +4273,15 @@ void CharacterService::RequestServerAssignment(const entt::entity aEntity) const
     }
 }
 
-// apActor is the actor itself, null once the game has freed it: its id may already name another object.
-void CharacterService::CancelServerAssignment(const entt::entity aEntity, const uint32_t aFormId, Actor* apActor) const noexcept
+/**
+ * Release a tracked actor's server character: handed on to another player, or as deleted when this game did away with it.
+ *
+ * @param aEntity Its entity.
+ * @param aFormId Its form id.
+ * @param apActor The actor itself, null once the game has freed it: its id may already name another object.
+ * @param aGoneForEveryone True to release it as deleted whatever its state: this game hides it behind another game's actor (QuestTwins).
+ */
+void CharacterService::CancelServerAssignment(const entt::entity aEntity, const uint32_t aFormId, Actor* apActor, const bool aGoneForEveryone) const noexcept
 {
     // Gone from the game, so its id may be given to an actor of the game's own next. See s_lastConnectionCopies.
     s_lastConnectionCopies.erase(aFormId);
@@ -3802,10 +4306,17 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
                          pPlayer ? glm::distance(static_cast<glm::vec3>(pSeen->position), static_cast<glm::vec3>(pPlayer->position)) : -1.f, pCell ? pCell->formID : 0,
                          pCell && pCell->IsAttached(), pSeen->IsDisabled(), pSeen->flags);
         }
+
+        // TEMPORARY: where a copy of ours stands when it is removed with its 3D (live-copy-grid-edge).
+        if (pSeen && !cGameMade && !pSeen->IsDeleted() && pSeen->GetNiNode())
+            CopyRemovalDiag::LogRemovedWith3D(pSeen);
     }
 
     if (m_world.all_of<RemoteComponent>(aEntity))
     {
+        if (!cTemporaryId)
+            s_droppedCopies[m_world.get<RemoteComponent>(aEntity).Id] = aFormId;
+
         Actor* pActor = apActor;
 
         if (pActor)
@@ -3827,6 +4338,9 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
             }
             else if (pActor->IsTemporary() && !IsProcessExiting())
             {
+                // Read first: below, the copy may be deleted.
+                const bool cOffByThisGame = IsSwitchedOffByThisGame(pActor);
+
                 // This runs while the game is disposing of the actor; freeing a copy it still holds is a use-after-free.
                 // Who still has a claim on it is recorded first; the outstanding BSPointerHandle count is what matters.
                 uint32_t claims = 0;
@@ -3867,14 +4381,13 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
                                  aFormId, handles, s_waitingCopies.size() + 1, CopyRemovalPolicy::kMaxWaiting);
 
                     // Disabled, not freed: silent, no AI, not drawn, and nothing dangling.
-                    FrameStartSwitchOff::Queue(pActor);
-                    s_waitingCopies.push_back(WaitingCopy{aFormId, pActor->GetHandle().handle.iBits, std::chrono::steady_clock::now()});
+                    QueueWaitingCopy(pActor, aFormId, CopyRemovalDiag::RemovalPath::Discovery);
                     ReleaseGhostOf(aFormId);
                     DeleteRemoteEntityComponents(aEntity);
 
                     // The server still counts this character as spawned here; announcing the cell again makes it re-send it.
                     if (m_transport.IsConnected())
-                        DiscoveryService::RequestCellReannounce();
+                        ReannounceUnlessOffByThisGame(aFormId, cOffByThisGame);
                     return;
                 }
 
@@ -3898,7 +4411,7 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
                 // The cell unloaded under the copy, but the server still counts this character as spawned here.
                 // Announcing the cell again makes the server re-send everything in it.
                 if (m_transport.IsConnected())
-                    DiscoveryService::RequestCellReannounce();
+                    ReannounceUnlessOffByThisGame(aFormId, cOffByThisGame);
             }
             else
             {
@@ -3942,11 +4455,15 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
         request.OwnershipEpoch = localComponent.OwnershipEpoch;
         request.Reason = OwnershipReleaseReason::Relinquish;
 
-        // A temporary actor marked deleted while its cell is still loaded was deleted on purpose, as by a script.
+        // A temporary actor deleted or switched off while its cell is still loaded was done away with on purpose, as by a script's Delete or Disable.
         // Handed to another player it would live on there, so it is released as deleted instead.
         // One already freed is let go as before: the game also frees those of a cell left by a door or a teleport, for a player still there to take on.
         const TESObjectCELL* pCell = apActor ? apActor->GetParentCellEx() : nullptr;
-        const bool cDeletedHere = cTemporaryId && apActor && apActor->IsDeleted() && pCell && pCell->IsAttached() && !IsProcessExiting();
+        // Only this game's own actor counts, switched off by the game or a script: a copy taken over from another game goes back to it,
+        // and one our own code switched off (OffByOurCode) is no script's doing.
+        const bool cSwitchedOff = cGameMade && apActor && !apActor->IsDeleted() && IsSwitchedOffByThisGame(apActor);
+        const bool cDoneAwayWithHere = cTemporaryId && apActor && (apActor->IsDeleted() || cSwitchedOff) && pCell && pCell->IsAttached();
+        const bool cDeletedHere = (aGoneForEveryone || cDoneAwayWithHere) && !IsProcessExiting();
         if (cDeletedHere)
             request.Reason = OwnershipReleaseReason::Deleted;
 
@@ -3973,7 +4490,12 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
         }
 
         if (cDeletedHere)
-            spdlog::info("Deleted: local actor {:X}, server id {:X}, was deleted here; released as deleted", aFormId, request.ServerId);
+        {
+            const char* cpWhat = cSwitchedOff ? "switched off" : "deleted";
+            if (aGoneForEveryone)
+                cpWhat = "hidden behind another game's actor";
+            spdlog::info("Deleted: local actor {:X}, server id {:X}, was {} here; released as deleted", aFormId, request.ServerId, cpWhat);
+        }
         else
             spdlog::info(
                 "Transferring ownership of local actor, server id: {:X}, epoch: {}, worldspace: {:X}, cell: {:X}, position: "
@@ -3992,7 +4514,81 @@ void CharacterService::CancelServerAssignment(const entt::entity aEntity, const 
                          request.ServerId);
         }
 
-        m_world.remove<LocalAnimationComponent, LocalComponent>(aEntity);
+        // Its factions too, or the entity would never be empty and stay for the rest of the session (StopTracking).
+        m_world.remove<LocalAnimationComponent, LocalComponent, CacheComponent>(aEntity);
+    }
+}
+
+/**
+ * Release a tracked actor's server character and stop tracking it here.
+ *
+ * @param aEntity Its entity.
+ * @param aFormId Its form id.
+ * @param apActor The actor, or null once the game has freed it.
+ * @param aGoneForEveryone True to release it as deleted for everybody (CancelServerAssignment).
+ */
+void CharacterService::StopTracking(const entt::entity aEntity, const uint32_t aFormId, Actor* apActor, const bool aGoneForEveryone) const noexcept
+{
+    CancelServerAssignment(aEntity, aFormId, apActor, aGoneForEveryone);
+
+    m_world.remove<EarlyAnimationBufferComponent>(aEntity);
+
+    if (m_world.all_of<FormIdComponent>(aEntity))
+        m_world.remove<FormIdComponent>(aEntity);
+
+    if (m_world.orphan(aEntity))
+        m_world.destroy(aEntity);
+}
+
+/**
+ * Hide this game's own actor behind another game's actor for the same quest alias (QuestTwins), as a ghost.
+ * Only one this game runs, or has not announced: one waiting for its server id is taken at a later check, and one another game runs is that game's.
+ *
+ * @param acGiveWay The actor and its twin.
+ */
+void CharacterService::GiveWayToQuestTwin(const QuestTwins::GiveWay& acGiveWay) const noexcept
+{
+    Actor* pOwn = Cast<Actor>(TESForm::GetById(acGiveWay.OwnFormId));
+    if (!pOwn)
+        return;
+    const auto view = m_world.view<FormIdComponent>();
+    const auto cEntity = Utils::FindByFormId(view, acGiveWay.OwnFormId);
+    if (cEntity && !m_world.all_of<LocalComponent>(*cEntity))
+        return;
+
+    CopyRegistry::SetStandIn(acGiveWay.OwnFormId, acGiveWay.TwinFormId);
+    // Only a loaded one now, as StandInForForeignCreature; one not loaded is hidden once it loads (ProcessNewEntity).
+    if (pOwn->GetNiNode() && !pOwn->IsDeleted() && !pOwn->IsStillLoading())
+        HideGhost(pOwn);
+    if (cEntity)
+        StopTracking(*cEntity, acGiveWay.OwnFormId, pOwn, true);
+    QuestTwins::NoteGaveWay(acGiveWay);
+
+    spdlog::info("QuestTwins: actor {:X} of this game gives way to {:X} (server id {:X}), the party leader's for the same quest alias; it is hidden here", acGiveWay.OwnFormId,
+                 acGiveWay.TwinFormId, acGiveWay.TwinServerId);
+}
+
+/**
+ * Every two seconds: this game's own actors that give way to the party leader's for the same quest alias,
+ * and those hidden before that come back because the party or its leader changed.
+ */
+void CharacterService::RunQuestTwins() const noexcept
+{
+    constexpr auto cEvery = std::chrono::seconds(2);
+    static std::chrono::steady_clock::time_point s_next{};
+    const auto cNow = std::chrono::steady_clock::now();
+    if (cNow < s_next)
+        return;
+    s_next = cNow + cEvery;
+
+    const QuestTwins::Changes cChanges = QuestTwins::FindChanges(m_world);
+    for (const auto& giveWay : cChanges.GiveWays)
+        GiveWayToQuestTwin(giveWay);
+    for (const uint32_t cOwnFormId : cChanges.TakeBacks)
+    {
+        CopyRegistry::ForgetGhost(cOwnFormId);
+        EnableGhost(cOwnFormId);
+        spdlog::info("QuestTwins: actor {:X} of this game no longer gives way (the party or its leader changed); shown again", cOwnFormId);
     }
 }
 
@@ -4094,7 +4690,7 @@ Actor* CharacterService::CreateCharacterForEntity(entt::entity aEntity) const no
 
     SetUpCopyFromSpawn(m_world, aEntity, pActor, acMessage, pInterpolationComponent->Position);
     MatchOwnersLife(pActor, acMessage.IsDead);
-    remoteComponent.DeadAtOwner = acMessage.IsDead;
+    DeadAtOwner::Set(remoteComponent, pActor, acMessage.IsDead);
 
     spdlog::info("Spawned character for entity, server id: {:X}", remoteComponent.Id);
 
@@ -4214,8 +4810,7 @@ void CharacterService::ProcessLeveledConforms() noexcept
     using ReconciliationStage = ActorExtension::ReconciliationStage;
 
     // Never touch references while the loading screen is up: the cell attach owns them, and changing them crashes the loader.
-    UI* pUI = UI::Get();
-    if (pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu")))
+    if (GameScreens::IsLoading())
         return;
 
     // A pick that matched when it arrived can stop matching: the game re-rolls a leveled actor when it builds it.
@@ -4352,14 +4947,15 @@ void CharacterService::ProcessLeveledConforms() noexcept
             continue;
         }
 
-        // DisableImpl() is asynchronous: it only queues a request to disable this actor.
+        // Disable() is asynchronous: it only queues a request to disable this actor.
         // Wait for the disabled flag and old 3D removal before changing the base.
-        RecentModelChanges::Note(pActor, RecentModelChanges::Kind::Disable);
-        pActor->DisableImpl();
+        pActor->Disable();
         stage = ReconciliationStage::WaitingForDisable;
         ++it;
     }
 }
+
+static bool SendsBonesToOwner(Actor* apActor, const InterpolationComponent& acInterpolation) noexcept;
 
 void CharacterService::RunLocalUpdates() const noexcept
 {
@@ -4418,10 +5014,6 @@ void CharacterService::RunLocalUpdates() const noexcept
         // Measurement: whether the heading sent for this player follows the headset or the body.
         VRBodySync::NoteHeading(pPlayer);
 
-        // Measurement: where the game keeps this player's own arrow, in the hand and on the string, and whether it is drawn.
-        if (pPlayer->actorState.IsWeaponDrawn())
-            VRBodySync::LogLocalArrowNodes(pPlayer, attackState);
-
         // Sent to the others when the arrow goes on and comes off, so their copy of this player shows it.
         static bool s_nockedSent = false;
         // Nocked from state 9 (the arrow on the string, pulled or not) until the bow is shot or put away (0).
@@ -4465,7 +5057,8 @@ void CharacterService::RunLocalUpdates() const noexcept
     // They go first: the movement after them can then come in any order.
     RequestActionEvents actionsMessage;
 
-    // Who moves this time: the player, mounts and actors in combat at each send, the others ten times a second.
+    // Who moves this time: the player, mounts, actors in combat and an NPC in this player's hands at each send, the others ten times a second.
+    // A held NPC goes at each send so that the others see the hand's pull as smoothly as the hand itself.
     struct Mover
     {
         uint32_t ServerId;
@@ -4487,7 +5080,8 @@ void CharacterService::RunLocalUpdates() const noexcept
 
         AnimationSystem::SerializeActions(actionsMessage, localComponent, animationComponent);
 
-        if (!fullSnapshot && formIdComponent.Id != 0x14 && !pActor->IsMount() && !pActor->IsInCombat())
+        if (!fullSnapshot && formIdComponent.Id != 0x14 && !pActor->IsMount() && !pActor->IsInCombat() &&
+            !VRBodySync::WasHeldByThisPlayerWithin(formIdComponent.Id, VRBodySync::cHeldPoseAfter))
             continue;
 
         // The player first: the first message of a frame starts a packet, and each one after may fall across two.
@@ -4496,6 +5090,19 @@ void CharacterService::RunLocalUpdates() const noexcept
         else
             movers.push_back(Mover{localComponent.Id, pActor});
     }
+
+#ifdef SKYRIMVR
+    // Another game's NPC in this player's hand that stays with that game: its bones go from here, and the server passes them on (RelayHeldBones).
+    const auto copyView = m_world.view<RemoteComponent, InterpolationComponent, FormIdComponent>();
+    for (const auto cEntity : copyView)
+    {
+        const uint32_t cFormId = copyView.get<FormIdComponent>(cEntity).Id;
+        if (!VRBodySync::WasHeldByThisPlayerWithin(cFormId, VRBodySync::cHeldPoseAfter))
+            continue;
+        if (Actor* pActor = Cast<Actor>(TESForm::GetById(cFormId)); pActor && SendsBonesToOwner(pActor, copyView.get<InterpolationComponent>(cEntity)))
+            movers.push_back(Mover{copyView.get<RemoteComponent>(cEntity).Id, pActor});
+    }
+#endif
 
     if (!actionsMessage.Actions.empty())
         m_transport.Send(actionsMessage);
@@ -4842,7 +5449,11 @@ void CharacterService::LayDownStandingBodies() noexcept
         if (height < cStandingHeight)
         {
             if (found != s_standing.end())
+            {
+                if (found->second.Tries > 0)
+                    spdlog::info("BodyStand: dead {:X} lies now, its pelvis {:.0f} over its feet, after {} tries", pActor->formID, height, std::min(found->second.Tries, cTries));
                 s_standing.erase(found);
+            }
             continue;
         }
         if (found == s_standing.end())
@@ -4853,10 +5464,15 @@ void CharacterService::LayDownStandingBodies() noexcept
         Standing& standing = s_standing[pActor->formID];
         const bool cStill = glm::distance(pelvis, standing.Pelvis) < cStillDistance;
         standing.Pelvis = pelvis;
-        if (!cStill || standing.Tries >= cTries)
+        if (!cStill || standing.Tries > cTries)
             continue;
 
         ++standing.Tries;
+        if (standing.Tries > cTries)
+        {
+            spdlog::warn("BodyStand: dead {:X} still stands after {} tries, its pelvis {:.0f} over its feet; left so", pActor->formID, cTries, height);
+            continue;
+        }
         const auto* pNpc = Cast<TESNPC>(pActor->baseForm);
         LayDownBody(pActor);
         spdlog::info("BodyStand: dead {:X} ({}) stands, its pelvis {:.0f} over its feet, with no ragdoll; laid down (try {})", pActor->formID,
@@ -4865,6 +5481,92 @@ void CharacterService::LayDownStandingBodies() noexcept
     s_skip = looked > cBodiesAtATime ? seen - 1 : 0;
 }
 #endif
+
+/**
+ * Find why a living NPC in this player's hand stays with the game that runs it.
+ *
+ * @param apActor The NPC, another game's.
+ * @param acInterpolation Its playback of its owner's reports, with the bones its owner sends.
+ * @return The reason, for the log line; null when it may be asked for.
+ */
+static const char* WhyHeldNpcStaysWithOwner(Actor* apActor, const InterpolationComponent& acInterpolation) noexcept
+{
+    if (acInterpolation.InterpolatedVRPose.HasData)
+        return "its owner sends its bones, as a hand moves it there too";
+    if (apActor->IsTemporary())
+        return "the server leaves a temporary actor with its owner while it lives";
+    if (apActor->IsMount())
+        return "a mount goes with its rider";
+    // Taken over on a ride, it loses its seat and a cart horse stops, as for the leader's claim.
+    if (RideAtOwner(apActor, &acInterpolation, false) != RiderClaimRule::Ride::None)
+        return "it rides, or draws a cart, in its owner's game, which a takeover would end";
+    // Taken over in its seat or bed, an NPC can lose it to this game's AI, or be sent the furniture's exit (Takeover::NoteGainedInFurniture).
+    if (apActor->actorState.SitSleepState() != RiderClaimRule::kOnItsFeet || Takeover::SitsByGraphAlone(apActor))
+        return "it sits or lies in furniture, which a takeover could make it leave";
+    return nullptr;
+}
+
+// The living NPCs of other games that this player's hands hold or just let go of, by form id; kept up to date by AskForHeldNpc.
+static std::unordered_map<uint32_t, HeldClaimRule::Hold> s_heldNpcs;
+
+/**
+ * Check whether this game sends the bones of another game's NPC that this player holds or just let go of, as the NPC stays with that game.
+ * One its owner's hand moves too is left to its owner's bones, and one this game may ask for is shown once it has it (AskForHeldNpc).
+ * One with no humanoid skeleton has no bones to send.
+ *
+ * @param apActor The NPC, another game's, in this player's hand.
+ * @param acInterpolation Its playback of its owner's reports, with the bones its owner sends.
+ * @return True when its bones go from here.
+ */
+static bool SendsBonesToOwner(Actor* apActor, const InterpolationComponent& acInterpolation) noexcept
+{
+    const auto& state = apActor->actorState;
+    if (apActor->GetExtension()->IsRemotePlayer() || state.IsDeadOrDying() || state.IsBleedingOut() || state.IsInKnockRagdoll() || acInterpolation.InterpolatedVRPose.HasData)
+        return false;
+    const auto it = s_heldNpcs.find(apActor->formID);
+    return it != s_heldNpcs.end() && HeldClaimRule::StaysWithOwner(it->second, std::chrono::steady_clock::now()) && VRBodySync::HasHumanoidSkeleton(apActor);
+}
+
+/**
+ * Ask for a living NPC another game runs once one of this player's HIGGS hands has held it for a moment, as a body in a hand is asked for.
+ * Only the game that runs an NPC sends its movement, so the others see what the hand does to it once this game runs it.
+ * Once per hold, and not while it stays with its owner (WhyHeldNpcStaysWithOwner): one that gets up from its chair in the hand is asked for a while after (HeldClaimRule).
+ *
+ * @param aEntity The NPC's entity.
+ * @param apActor The NPC.
+ * @param acRemote Its remote component.
+ * @param acInterpolation Its playback of its owner's reports, with the bones its owner sends.
+ */
+void CharacterService::AskForHeldNpc(const entt::entity aEntity, Actor* apActor, const RemoteComponent& acRemote, const InterpolationComponent& acInterpolation) const noexcept
+{
+    const auto cHeldFor = VRBodySync::HeldByThisPlayerFor(apActor->formID);
+    if (cHeldFor == 0ms)
+    {
+        const auto it = s_heldNpcs.find(apActor->formID);
+        if (it == s_heldNpcs.end())
+            return;
+        // Its bones still go to its owner for a moment after the hand let go (SendsBonesToOwner).
+        if (VRBodySync::WasHeldByThisPlayerWithin(apActor->formID, VRBodySync::cHeldPoseAfter))
+            HeldClaimRule::EndHold(it->second);
+        else
+            s_heldNpcs.erase(it);
+        return;
+    }
+    if (apActor->IsDead())
+        return;
+
+    const char* pStaysBecause = WhyHeldNpcStaysWithOwner(apActor, acInterpolation);
+    const HeldClaimRule::Step cStep = HeldClaimRule::NextStep(s_heldNpcs[apActor->formID], std::chrono::steady_clock::now(), cHeldFor, pStaysBecause != nullptr);
+    if (cStep == HeldClaimRule::Step::SayItStays)
+        spdlog::info("HeldActor: NPC {:X} (server id {:X}) is held here, but {}; left to its owner, {}", apActor->formID, acRemote.Id, pStaysBecause,
+                     SendsBonesToOwner(apActor, acInterpolation) ? "which is sent its bones" : "and only this player sees the hold");
+    if (cStep != HeldClaimRule::Step::Ask)
+        return;
+    spdlog::info("HeldActor: NPC {:X} (server id {:X}) is held here; asking for it, so that this side sends {}", apActor->formID, acRemote.Id,
+                 VRBodySync::HasHumanoidSkeleton(apActor) ? "its bones" : "where it is, not how it is bent, as it has no humanoid skeleton");
+    if (!RequestOwnership(apActor->formID, acRemote.Id, aEntity, ClaimReason::Held))
+        spdlog::info("HeldActor: NPC {:X}: not asked after all (ownership epoch {} known here)", apActor->formID, acRemote.OwnershipEpoch);
+}
 
 /**
  * Run the copies of other games' characters: their places, actions and faces, and the 3D step of the ones whose 3D just came.
@@ -4908,8 +5610,15 @@ void CharacterService::RunRemoteUpdates() noexcept
             if (!RequestOwnership(pFormIdComponent->Id, remoteComponent.Id, entity))
                 spdlog::info("Body {:X}: not asked after all (ownership epoch {} known here)", pFormIdComponent->Id, remoteComponent.OwnershipEpoch);
         }
+        // A living NPC in one of this player's hands is asked for too, for the same reason.
+        if (pActor && pFormIdComponent)
+            AskForHeldNpc(entity, pActor, interpolatedEntities.get<RemoteComponent>(entity), interpolationComponent);
 #endif
     }
+
+#ifdef SKYRIMVR
+    HeldElsewhere::ShowHolds();
+#endif
 
     auto animatedView = m_world.view<RemoteComponent, RemoteAnimationComponent, FormIdComponent>();
 
@@ -4969,7 +5678,7 @@ void CharacterService::RunRemoteUpdates() noexcept
             pActor->LoadAnimationVariables(waitingFor3D.SpawnRequest.ActionsToReplay.Actions[0].Variables);
         }
 
-        m_weaponDrawUpdates[pActor->formID] = {waitingFor3D.SpawnRequest.IsWeaponDrawn};
+        QueueArrivalDraw(entity, pActor->formID, waitingFor3D.SpawnRequest.IsWeaponDrawn);
         if (waitingFor3D.SpawnRequest.IsPlayer)
             spdlog::info("Player copy {:X} came with its weapon {}", pActor->formID, waitingFor3D.SpawnRequest.IsWeaponDrawn ? "drawn" : "sheathed");
 
@@ -4982,6 +5691,9 @@ void CharacterService::RunRemoteUpdates() noexcept
             pExtension->RevivedSinceDeath = waitingFor3D.SpawnRequest.RevivedSinceDeath;
             pExtension->AwaitingFirst3D = false;
         }
+        // Its owner's word may have come while it waited, and is only in its spawn request then (ActorValueService::OnDeathStateChange).
+        if (pActor->GetExtension()->IsRemote())
+            DeadAtOwner::SetOnActor(pActor, waitingFor3D.SpawnRequest.IsDead);
         if (pActor->IsDead() != waitingFor3D.SpawnRequest.IsDead && !cStaysBody)
         {
             if (waitingFor3D.SpawnRequest.IsDead)
@@ -4989,7 +5701,8 @@ void CharacterService::RunRemoteUpdates() noexcept
             waitingFor3D.SpawnRequest.IsDead ? pActor->Kill() : pActor->Respawn();
         }
         // Dead here already, so nothing above plays a death, and the 3D it just got stands.
-        else if (pActor->IsDead())
+        // One about to die falls by itself.
+        else if (pActor->IsDead() && !pActor->IsAboutToDie())
         {
             spdlog::info("Character {:X} ({:X}) came back as a body; laid down now that it has its 3D", waitingFor3D.SpawnRequest.ServerId, pActor->formID);
             LayDownBody(pActor);
@@ -5053,8 +5766,24 @@ void CharacterService::RunFactionsUpdates() const noexcept
         m_transport.Send(message);
 }
 
+/**
+ * Make or place the copies that wait for their 3D, for the characters that belong beside this player now (IsWaitingCharacterHere).
+ * Nothing is done while a loading screen is up.
+ */
 void CharacterService::RunSpawnUpdates() const noexcept
 {
+    // Never make or move references while the loading screen is up: the cell attach owns them (see ProcessLeveledConforms).
+    if (GameScreens::IsLoading())
+        return;
+
+    PlayerCharacter* pPlayer = PlayerCharacter::Get();
+    const TES* pTES = TES::Get();
+    if (!pPlayer || !pPlayer->parentCell || !pTES)
+        return;
+
+    const bool cPlayerOutdoors = pPlayer->GetWorldSpace() != nullptr;
+    const GridCellCoords cPlayerGrid(pTES->centerGridX, pTES->centerGridY);
+
     auto invisibleView = m_world.view<RemoteComponent, InterpolationComponent, RemoteAnimationComponent, WaitingFor3D>(entt::exclude<FormIdComponent>);
     Vector<entt::entity> entities(invisibleView.begin(), invisibleView.end());
 
@@ -5063,87 +5792,78 @@ void CharacterService::RunSpawnUpdates() const noexcept
         auto& remoteComponent = m_world.get<RemoteComponent>(entity);
         auto& interpolationComponent = m_world.get<InterpolationComponent>(entity);
 
-        if (const auto pWorldSpace = PlayerCharacter::Get()->GetWorldSpace())
+        const auto& cSpawnRequest = m_world.get<WaitingFor3D>(entity).SpawnRequest;
+        if (!IsWaitingCharacterHere(m_world, cSpawnRequest, interpolationComponent.Position, pPlayer->parentCell, cPlayerOutdoors, cPlayerGrid))
+            continue;
+
+        // The id lookup can return a freed copy (EngineFixesVR's FormCaching), and casting it faults.
+        // So the object is checked to be a live game object first; a dead one counts as no copy.
+        TESForm* pCached = TESForm::GetById(remoteComponent.CachedRefId);
+        if (pCached && !IsLiveGameObject(pCached))
         {
-            float characterX = interpolationComponent.Position.x;
-            float characterY = interpolationComponent.Position.y;
-            const auto characterCoords = GridCellCoords::CalculateGridCellCoords(characterX, characterY);
-            const TES* pTES = TES::Get();
-            const auto playerCoords = GridCellCoords(pTES->centerGridX, pTES->centerGridY);
+            spdlog::warn("Cached copy {:X} of remote character {:X} no longer resolves to a live object; making a fresh one",
+                         remoteComponent.CachedRefId, remoteComponent.Id);
+            remoteComponent.CachedRefId = 0;
+            pCached = nullptr;
+        }
 
-            // A dragon can fight well outside the 5x5 grid, so it is created at the server's wide range too.
-            // Not a stand-in (FormId set): outside the loaded cells the game deletes it at once, and it would be remade every frame.
-            const auto& cSpawnRequest = m_world.get<WaitingFor3D>(entity).SpawnRequest;
-            const bool isDragon = cSpawnRequest.IsDragon && cSpawnRequest.FormId == GameId{};
-            if (GridCellCoords::IsCellInGridCell(characterCoords, playerCoords, isDragon))
+        // A copy whose base changed is no longer ours: the game reused its id for one of its own actors (see ClaimCopyId).
+        if (pCached && remoteComponent.CachedBaseId != 0)
+        {
+            const auto* pCachedActor = Cast<Actor>(pCached);
+            if (!pCachedActor || !pCachedActor->baseForm || pCachedActor->baseForm->formID != remoteComponent.CachedBaseId)
             {
-                // The id lookup can return a freed copy (EngineFixesVR's FormCaching), and casting it faults.
-                // So the object is checked to be a live game object first; a dead one counts as no copy.
-                TESForm* pCached = TESForm::GetById(remoteComponent.CachedRefId);
-                if (pCached && !IsLiveGameObject(pCached))
-                {
-                    spdlog::warn("Cached copy {:X} of remote character {:X} no longer resolves to a live object; making a fresh one",
-                                 remoteComponent.CachedRefId, remoteComponent.Id);
-                    remoteComponent.CachedRefId = 0;
-                    pCached = nullptr;
-                }
-
-                // A copy whose base changed is no longer ours: the game reused its id for one of its own actors (see ClaimCopyId).
-                if (pCached && remoteComponent.CachedBaseId != 0)
-                {
-                    const auto* pCachedActor = Cast<Actor>(pCached);
-                    if (!pCachedActor || !pCachedActor->baseForm || pCachedActor->baseForm->formID != remoteComponent.CachedBaseId)
-                    {
-                        spdlog::warn("Copy {:X} of server character {:X} is gone; its id now names another actor (base {:X}, the copy's was {:X}). A new copy is made",
-                                     remoteComponent.CachedRefId, remoteComponent.Id, pCachedActor && pCachedActor->baseForm ? pCachedActor->baseForm->formID : 0,
-                                     remoteComponent.CachedBaseId);
-                        remoteComponent.CachedRefId = 0;
-                        remoteComponent.CachedBaseId = 0;
-                        pCached = nullptr;
-                    }
-                }
-
-                auto* pActor = Cast<Actor>(pCached);
-                if (!pActor)
-                {
-                    // A character that cannot be built here is retried every 5 s, not every frame.
-                    static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_nextAttempt;
-                    const auto cNow = std::chrono::steady_clock::now();
-                    auto& nextAttempt = s_nextAttempt[remoteComponent.Id];
-                    if (cNow < nextAttempt)
-                        continue;
-                    if (s_nextAttempt.size() > 1024)
-                        s_nextAttempt.clear();
-
-                    // A copy gone within two seconds of being made would be removed again, so it waits like a failed one.
-                    static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_madeAt;
-                    if (s_madeAt.size() > 1024)
-                        s_madeAt.clear();
-                    if (const auto cMade = s_madeAt.find(remoteComponent.Id); cMade != s_madeAt.end() && cNow - cMade->second < std::chrono::seconds(2))
-                    {
-                        spdlog::info("Copy of server character {:X} made {} ms ago is gone again; next try in 5 s", remoteComponent.Id,
-                                     std::chrono::duration_cast<std::chrono::milliseconds>(cNow - cMade->second).count());
-                        s_madeAt.erase(cMade);
-                        s_nextAttempt[remoteComponent.Id] = cNow + std::chrono::seconds(5); // not nextAttempt: the map may have been cleared above
-                        continue;
-                    }
-
-                    pActor = CreateCharacterForEntity(entity);
-                    if (!pActor)
-                    {
-                        s_nextAttempt[remoteComponent.Id] = cNow + std::chrono::seconds(5);
-                        continue;
-                    }
-                    s_madeAt[remoteComponent.Id] = cNow;
-
-                    remoteComponent.CachedRefId = pActor->formID;
-                    remoteComponent.CachedBaseId = CopyRegistry::IsOwnCopy(pActor->formID) && pActor->baseForm ? pActor->baseForm->formID : 0;
-                    ClaimCopyId(entity, pActor->formID);
-                }
-
-                pActor->MoveTo(PlayerCharacter::Get()->parentCell, interpolationComponent.Position);
+                spdlog::warn("Copy {:X} of server character {:X} is gone; its id now names another actor (base {:X}, the copy's was {:X}). A new copy is made",
+                             remoteComponent.CachedRefId, remoteComponent.Id, pCachedActor && pCachedActor->baseForm ? pCachedActor->baseForm->formID : 0,
+                             remoteComponent.CachedBaseId);
+                remoteComponent.CachedRefId = 0;
+                remoteComponent.CachedBaseId = 0;
+                pCached = nullptr;
             }
         }
+
+        auto* pActor = Cast<Actor>(pCached);
+        if (!pActor)
+        {
+            // A character that cannot be built here is retried every 5 s, not every frame.
+            static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_nextAttempt;
+            const auto cNow = std::chrono::steady_clock::now();
+            auto& nextAttempt = s_nextAttempt[remoteComponent.Id];
+            if (cNow < nextAttempt)
+                continue;
+            if (s_nextAttempt.size() > 1024)
+                s_nextAttempt.clear();
+
+            // A copy gone within two seconds of being made would be removed again, so it waits like a failed one.
+            static std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> s_madeAt;
+            if (s_madeAt.size() > 1024)
+                s_madeAt.clear();
+            if (const auto cMade = s_madeAt.find(remoteComponent.Id); cMade != s_madeAt.end() && cNow - cMade->second < std::chrono::seconds(2))
+            {
+                spdlog::info("Copy of server character {:X} made {} ms ago is gone again; next try in 5 s", remoteComponent.Id,
+                             std::chrono::duration_cast<std::chrono::milliseconds>(cNow - cMade->second).count());
+                s_madeAt.erase(cMade);
+                s_nextAttempt[remoteComponent.Id] = cNow + std::chrono::seconds(5); // not nextAttempt: the map may have been cleared above
+                continue;
+            }
+
+            pActor = CreateCharacterForEntity(entity);
+            if (!pActor)
+            {
+                s_nextAttempt[remoteComponent.Id] = cNow + std::chrono::seconds(5);
+                continue;
+            }
+            s_madeAt[remoteComponent.Id] = cNow;
+
+            remoteComponent.CachedRefId = pActor->formID;
+            remoteComponent.CachedBaseId = CopyRegistry::IsOwnCopy(pActor->formID) && pActor->baseForm ? pActor->baseForm->formID : 0;
+            ClaimCopyId(entity, pActor->formID);
+        }
+
+        // Indoors a copy already in the player's cell is left to get its 3D there: a MoveTo drops an actor's 3D for a frame.
+        // Outdoors it is moved every frame until its 3D comes, as before.
+        if (cPlayerOutdoors || pActor->parentCell != pPlayer->parentCell)
+            pActor->MoveTo(pPlayer->parentCell, interpolationComponent.Position);
     }
 }
 
@@ -5153,10 +5873,11 @@ void CharacterService::RunExperienceUpdates() noexcept
     if (!s_sendThrottle.TakeTurn())
         return;
 
-    if (m_cachedExperience == 0.f)
-        return;
-
+    // Experience earned without a party is not shared, also not with a party joined later.
     if (!World::Get().GetPartyService().IsInParty())
+        m_cachedExperience = 0.f;
+
+    if (m_cachedExperience == 0.f)
         return;
 
     SyncExperienceRequest message;
@@ -5199,7 +5920,7 @@ void CharacterService::ApplyPendingInventories() noexcept
         const Inventory& cContent = it->second.Content;
         const Inventory current = pActor->GetActorInventory();
         if (current.Entries != cContent.Entries || current.CurrentMagicEquipment != cContent.CurrentMagicEquipment)
-            pActor->SetActorInventory(cContent);
+            pActor->SetActorInventory(cContent, it->second.AsOwner);
         spdlog::info("Inventory of {:X} applied now that the actor is loaded here", it->first);
         it = m_pendingInventories.erase(it);
     }
@@ -5224,40 +5945,165 @@ bool CharacterService::IsSameCopy(const uint32_t aFormId, const PendingInventory
     return false;
 }
 
-void CharacterService::OnNotifyInventoryChanges(const NotifyInventoryChanges& acMessage) noexcept
+/**
+ * Find the inventory a copy is still to be given: its spawn request's while it waits for its 3D, or one that waits for its AI process (m_pendingInventories).
+ *
+ * @param aServerId The copy's server id.
+ * @param aOwnershipEpoch The ownership epoch the copy has to be at.
+ * @return The inventory, or null when the copy waits for none.
+ */
+Inventory* CharacterService::FindWaitingInventory(const uint32_t aServerId, const uint32_t aOwnershipEpoch) noexcept
 {
-    if (acMessage.OwnershipEpoch == 0)
-        return;
+    if (aOwnershipEpoch == 0)
+        return nullptr;
 
-    // A copy waiting for its 3D gets its spawn request's inventory once it has it, which would undo this change.
     auto waitingView = m_world.view<RemoteComponent, WaitingFor3D>();
     for (auto entity : waitingView)
     {
         const auto& cRemote = waitingView.get<RemoteComponent>(entity);
-        if (cRemote.Id != acMessage.ServerId || cRemote.OwnershipEpoch != acMessage.OwnershipEpoch)
-            continue;
-        if (!acMessage.Drop || acMessage.Item.Count < 0)
-        {
-            waitingView.get<WaitingFor3D>(entity).SpawnRequest.InventoryContent.AddOrRemoveEntry(acMessage.Item);
-            spdlog::info("CopyInventory: waiting copy {:X}, an inventory change from its owner applied to its spawn request too ({:+})", acMessage.ServerId, acMessage.Item.Count);
-        }
-        return;
+        if (cRemote.Id == aServerId && cRemote.OwnershipEpoch == aOwnershipEpoch)
+            return &waitingView.get<WaitingFor3D>(entity).SpawnRequest.InventoryContent;
     }
 
     for (auto it = m_pendingInventories.begin(); it != m_pendingInventories.end(); ++it)
     {
-        if (it->second.ServerId != acMessage.ServerId || it->second.OwnershipEpoch != acMessage.OwnershipEpoch)
-            continue;
-        // As InventoryService applies it to the actor: a drop takes the items out, a pick-up does nothing yet.
-        if (!acMessage.Drop || acMessage.Item.Count < 0)
-        {
-            it.value().Content.AddOrRemoveEntry(acMessage.Item);
-            spdlog::info("CopyInventory: waiting inventory of {:X}, an inventory change from its owner applied to it too ({:+})", it->first, acMessage.Item.Count);
-        }
-        return;
+        if (it->second.ServerId == aServerId && it->second.OwnershipEpoch == aOwnershipEpoch)
+            return &it.value().Content;
     }
+    return nullptr;
 }
 
+/**
+ * Apply an item its owner's game gave or took to the inventory the copy is still to be given, which would undo the change otherwise.
+ *
+ * @param acMessage The item change.
+ */
+void CharacterService::OnNotifyInventoryChanges(const NotifyInventoryChanges& acMessage) noexcept
+{
+    // As InventoryService applies it to the actor: a drop takes the items out, a pick-up does nothing yet.
+    if (acMessage.Drop && acMessage.Item.Count >= 0)
+        return;
+    Inventory* pWaiting = FindWaitingInventory(acMessage.ServerId, acMessage.OwnershipEpoch);
+    if (!pWaiting)
+        return;
+    pWaiting->AddOrRemoveEntry(acMessage.Item);
+    spdlog::info("CopyInventory: waiting copy {:X}, an inventory change from its owner applied to the inventory it is still to be given ({:+})", acMessage.ServerId,
+                 acMessage.Item.Count);
+}
+
+/**
+ * Apply what its owner's game has the character wear to the inventory the copy is still to be given.
+ * Without this the copy puts on what it wore as it was spawned: a body dressed or undressed by a script in its first moment shows the old clothes, or none.
+ *
+ * @param acMessage The equipment change, with all the owner's character wears after it.
+ */
+void CharacterService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& acMessage) noexcept
+{
+    Inventory* pWaiting = FindWaitingInventory(acMessage.ServerId, acMessage.OwnershipEpoch);
+    if (!pWaiting)
+        return;
+    pWaiting->UpdateEquipment(acMessage.CurrentInventory);
+    spdlog::info("CopyInventory: waiting copy {:X}, what its owner's character wears now applied to the inventory it is still to be given ({} worn)", acMessage.ServerId,
+                 acMessage.CurrentInventory.Entries.size());
+}
+
+/**
+ * Tell what a copy's owner did with its weapon, as the actions replayed on the copy show.
+ *
+ * @param acAnimation The copy's animation component.
+ * @param aOldUntil The owner's moment up to which its actions count as old, when later than the history the copy came with.
+ * @return What its owner did.
+ */
+static WeaponDrawRules::OwnerActions OwnerActionsOf(const RemoteAnimationComponent& acAnimation, const uint64_t aOldUntil) noexcept
+{
+    const ActionEvent& acLast = acAnimation.LastRanAction;
+    return WeaponDrawRules::OwnerActions{std::max(aOldUntil, acAnimation.HistoryTick), acLast.Tick,
+                                         WeaponDrawRules::IsWeaponOut(acLast.EventName.c_str(), ActorState::WeaponStateOf(acLast.State2)), acAnimation.LastDrawPlayedTick};
+}
+
+/**
+ * Queue the weapon of a copy that just got its 3D and its inventory: drawn or sheathed as its owner has it by now (WeaponDrawRules::AtArrival).
+ *
+ * @param aEntity The copy's entity.
+ * @param aFormId The copy.
+ * @param aCameDrawn The state the copy was made with.
+ */
+void CharacterService::QueueArrivalDraw(const entt::entity aEntity, const uint32_t aFormId, const bool aCameDrawn) noexcept
+{
+    WeaponDrawData draw(aCameDrawn);
+    if (const auto* pAnimation = m_world.try_get<RemoteAnimationComponent>(aEntity))
+    {
+        const WeaponDrawRules::Queued cQueued = WeaponDrawRules::AtArrival(aCameDrawn, OwnerActionsOf(*pAnimation, 0));
+        if (cQueued.Drawn != aCameDrawn)
+            spdlog::info("Weapon of copy {:X}: it came {}, its owner had it {} before it got its inventory; that is given to it", aFormId, aCameDrawn ? "drawn" : "sheathed",
+                         cQueued.Drawn ? "drawn" : "sheathed");
+        draw.m_drawWeapon = cQueued.Drawn;
+        draw.m_actionTickWhenQueued = cQueued.NewestAction;
+    }
+    m_weaponDrawUpdates[aFormId] = draw;
+}
+
+/**
+ * Bring what is queued for a copy that arrived up to its owner's newest actions (WeaponDrawRules).
+ * When its owner has drawn or sheathed since, the queued state is changed to that one and given anew.
+ *
+ * @param aFormId The copy.
+ * @param aData What is queued for it.
+ * @return False when the copy has played its owner's own draw or sheathe since, so nothing is left to force.
+ */
+bool CharacterService::RefreshQueuedDraw(const uint32_t aFormId, WeaponDrawData& aData) const noexcept
+{
+    // Asked for a copy already in view: the newest state is what was asked.
+    if (aData.m_correction || aData.m_forced)
+        return true;
+    const auto view = m_world.view<FormIdComponent, RemoteAnimationComponent>();
+    const auto cEntity = Utils::FindById<FormIdComponent>(view, aFormId);
+    if (!cEntity)
+        return true;
+    const WeaponDrawRules::OwnerActions cActions = OwnerActionsOf(view.get<RemoteAnimationComponent>(*cEntity), aData.m_actionTickWhenQueued);
+    if (WeaponDrawRules::HasPlayedOwnersDraw(cActions))
+    {
+        spdlog::info("Weapon of copy {:X}: it came {} and has played its owner's own draw or sheathe since; nothing is forced", aFormId, aData.m_drawWeapon ? "drawn" : "sheathed");
+        return false;
+    }
+    if (const bool cToBeDrawn = WeaponDrawRules::IsToBeDrawn(aData.m_drawWeapon, cActions); cToBeDrawn != aData.m_drawWeapon)
+    {
+        spdlog::info("Weapon of copy {:X}: it came {}, its owner has it {} since; that is given to it", aFormId, aData.m_drawWeapon ? "drawn" : "sheathed",
+                     cToBeDrawn ? "drawn" : "sheathed");
+        const uint64_t cQueuedAt = aData.m_actionTickWhenQueued;
+        aData = WeaponDrawData(cToBeDrawn);
+        aData.m_actionTickWhenQueued = cQueuedAt;
+    }
+    return true;
+}
+
+/**
+ * Tell whether the weapon in a copy's right hand, by the game's own list, still hangs in its sheath on the copy's body.
+ * Only a swung weapon and a bow have a sheath that is known here, and only on VR.
+ *
+ * @param apActor The copy; never null.
+ * @return True when it does, false when it does not; none when that cannot be told.
+ */
+static std::optional<bool> IsWeaponStillInSheath([[maybe_unused]] Actor* apActor) noexcept
+{
+#ifdef SKYRIMVR
+    const TESForm* pRight = apActor->GetEquippedWeapon(1);
+    if (!pRight || pRight->formType != FormType::Weapon)
+        return std::nullopt;
+    const auto* pWeapon = static_cast<const TESObjectWEAP*>(pRight);
+    if (pWeapon->IsSwung())
+        return VRBodySync::HasWeaponInSheath(apActor);
+    if (pWeapon->GetKind() == TESObjectWEAP::Kind::Bow)
+        return VRBodySync::HasBowInSheath(apActor);
+#endif
+    return std::nullopt;
+}
+
+/**
+ * Draw or sheathe the copies queued for it, each in two passes: the game's own weapon drawing does not always take at once.
+ *
+ * @param acUpdateEvent The update, for the time since the last one.
+ */
 void CharacterService::ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) noexcept
 {
     std::vector<uint32_t> toRemove{};
@@ -5267,6 +6113,11 @@ void CharacterService::ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) 
         auto& data = m_weaponDrawUpdates[cId];
 
         data.m_timer += acUpdateEvent.Delta;
+        if (!RefreshQueuedDraw(cId, data))
+        {
+            toRemove.push_back(cId);
+            continue;
+        }
 
         // Remote actors get 2 passes because Skyrim's weapon drawing is the most finnicky thing in existence.
         double maxTime = data.m_isFirstPass ? 0.5 : 2.0;
@@ -5274,7 +6125,8 @@ void CharacterService::ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) 
             continue;
 
         Actor* pActor = Cast<Actor>(TESForm::GetById(cId));
-        if (!pActor || !pActor->GetExtension()->IsRemote())
+        // A body draws nothing.
+        if (!pActor || !pActor->GetExtension()->IsRemote() || pActor->actorState.IsDeadOrDying())
         {
             toRemove.push_back(cId);
             continue;
@@ -5286,15 +6138,20 @@ void CharacterService::ApplyCachedWeaponDraws(const UpdateEvent& acUpdateEvent) 
         // A sheathe forced on it starts no animation, so the copy would wait for good for a sheathe that never plays.
         // A game that takes the character over would keep asking for that sheathe and be refused.
         const bool cAlreadySheathed = !data.m_drawWeapon && cStateBefore == ActorState::WeaponState::Sheathed;
-        // A correction's draw that took is not played again: a copy in view would draw its sword twice.
-        const bool cAlreadyDrawn = data.m_correction && data.m_drawWeapon && cStateBefore == ActorState::WeaponState::Drawn;
+        // A draw that took is not forced again: a drawn copy would be left half-drawn (wantToDraw) for good, or draw its sword twice.
+        // The first pass of a copy that just arrived is forced all the same, as its state may say drawn with no draw played.
+        const WeaponDrawRules::DrawPass cPass{data.m_isFirstPass, data.m_correction, data.m_firstNeverStarted, data.m_firstNeverStarted ? IsWeaponStillInSheath(pActor) : std::nullopt};
+        const bool cAlreadyDrawn = data.m_drawWeapon && WeaponDrawRules::IsDrawDone(static_cast<uint32_t>(cStateBefore), cPass);
         if (!cAlreadySheathed && !cAlreadyDrawn)
             pActor->SetWeaponDrawnEx(data.m_drawWeapon);
+        data.m_firstNeverStarted = data.m_isFirstPass && data.m_drawWeapon && pActor->actorState.GetWeaponState() == ActorState::WeaponState::WantToDraw;
         // A forced draw that started is not played again by the second pass on a copy in view.
-        if (data.m_forced && data.m_isFirstPass && pActor->actorState.GetWeaponState() != ActorState::WeaponState::Sheathed)
+        if (data.m_forced && data.m_isFirstPass && !data.m_firstNeverStarted && pActor->actorState.GetWeaponState() != ActorState::WeaponState::Sheathed)
             data.m_correction = true;
-        if (pActor->GetExtension()->IsRemotePlayer())
-            spdlog::info("Weapon of player copy {:X} {} ({} pass); the game went from {} to {}", cId,
+        // TEMPORARY for an NPC's copy that arrives with its weapon out: says whether the game took each forced draw.
+        const bool cPlayerCopy = pActor->GetExtension()->IsRemotePlayer();
+        if (cPlayerCopy || data.m_drawWeapon)
+            spdlog::info("Weapon of {} copy {:X} {} ({} pass); the game went from {} to {}", cPlayerCopy ? "player" : "NPC", cId,
                          cAlreadySheathed ? "already sheathed, left as it is" : cAlreadyDrawn ? "already drawn, left as it is" : data.m_drawWeapon ? "set drawn" : "set sheathed",
                          data.m_isFirstPass ? "first" : "second", ActorState::WeaponStateName(cStateBefore), ActorState::WeaponStateName(pActor->actorState.GetWeaponState()));
 
@@ -5317,8 +6174,8 @@ void CharacterService::SendClashes() noexcept
     while (VRBodySync::TakeClash(clash))
     {
         auto view = m_world.view<FormIdComponent, RemoteComponent>();
-        const auto it = Utils::FindByFormId(view, clash.FormId);
-        if (!it)
+        const auto cOtherEntity = Utils::FindByFormId(view, clash.FormId);
+        if (!cOtherEntity)
             continue;
         // A weapon on a hand holding no weapon or shield is a hit on the hand, not a parry: nothing is felt, heard or sent.
         // Such touches are logged at most every 5 s.
@@ -5354,7 +6211,7 @@ void CharacterService::SendClashes() noexcept
             continue;
         }
         ClashRequest request{};
-        request.OtherId = view.get<RemoteComponent>(*it).Id;
+        request.OtherId = view.get<RemoteComponent>(*cOtherEntity).Id;
         request.OtherSide = clash.Side;
         request.OwnSide = clash.OwnSide;
         request.Point = clash.Point;
@@ -5372,8 +6229,8 @@ void CharacterService::OnNotifyClash(const NotifyClash& acMessage) const noexcep
 {
     // Every player near it is told; the one whose weapon it was feels it.
     auto view = m_world.view<FormIdComponent, LocalComponent>();
-    const auto it = Utils::FindByFormId(view, 0x14);
-    const bool cOurs = it && view.get<LocalComponent>(*it).Id == acMessage.OtherId;
+    const auto cPlayerEntity = Utils::FindByFormId(view, 0x14);
+    const bool cOurs = cPlayerEntity && view.get<LocalComponent>(*cPlayerEntity).Id == acMessage.OtherId;
     const glm::vec3 point(acMessage.Point);
     const int64_t cAgo = static_cast<int64_t>(m_transport.GetClock().GetCurrentTick()) - static_cast<int64_t>(acMessage.Tick);
     spdlog::info("Clash from server {}: their {} met {} {} weapon at ({:.0f}), {:.0f} units a second, {} ms ago", acMessage.FromId,
@@ -5392,11 +6249,11 @@ void CharacterService::OnNotifyClash(const NotifyClash& acMessage) const noexcep
 void CharacterService::OnNotifyArrowNocked(const NotifyArrowNocked& acMessage) const noexcept
 {
     auto view = m_world.view<RemoteComponent, FormIdComponent>();
-    const auto it = Utils::FindById<RemoteComponent>(view, acMessage.ServerId);
-    if (!it)
+    const auto cArcherEntity = Utils::FindById<RemoteComponent>(view, acMessage.ServerId);
+    if (!cArcherEntity)
         return;
 
-    Actor* pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(*it).Id));
+    Actor* pActor = Cast<Actor>(TESForm::GetById(view.get<FormIdComponent>(*cArcherEntity).Id));
     if (!pActor || !pActor->GetNiNode() || pActor->IsDead())
         return;
 
@@ -5427,8 +6284,6 @@ void CharacterService::OnNotifyArrowNocked(const NotifyArrowNocked& acMessage) c
     if (!pBipedHolder || !*static_cast<void**>(pBipedHolder))
         return;
 #ifdef SKYRIMVR
-    size_t before = 0;
-    VRBodySync::NodesNamedLike(pActor, "arrow", 0, before);
     // An arrow going from the hand to the string, or back, is the same arrow: only how it is held changes.
     const bool cHad = VRBodySync::HasCopyArrow(pActor->formID);
     VRBodySync::ArrowHold hold{};
@@ -5444,10 +6299,4 @@ void CharacterService::OnNotifyArrowNocked(const NotifyArrowNocked& acMessage) c
 #endif
     spdlog::info("ArrowNocked: {:X} (server {:X}): arrow {}", pActor->formID, acMessage.ServerId,
                  acMessage.Nocked ? "put on the string" : acMessage.InHand ? "held in the hand" : "taken off the string");
-#ifdef SKYRIMVR
-    // TEMPORARY: which arrow nodes the copy has, until the arrow is checked in a session.
-    size_t after = 0;
-    const std::string names = VRBodySync::NodesNamedLike(pActor, "arrow", 16, after);
-    spdlog::info("ArrowNocked: {:X} has {} node(s) named like an arrow, {} before{}{}", pActor->formID, after, before, names.empty() ? "" : ": ", names);
-#endif
 }

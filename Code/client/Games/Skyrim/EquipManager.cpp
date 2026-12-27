@@ -8,11 +8,13 @@
 
 #include <World.h>
 #include <Copies/RecentModelChanges.h>
+#include <ModCompat/BodyCoverItem.h>
 
 #include <Games/Skyrim/Forms/TESAmmo.h>
 #include <AI/AIProcess.h>
 #include <Games/Skyrim/Misc/MiddleProcess.h>
 #include <DefaultObjectManager.h>
+#include <Components/BGSEquipType.h>
 
 struct BGSEquipSlot : TESForm
 {
@@ -82,12 +84,30 @@ EquipManager* EquipManager::Get() noexcept
     return *s_singleton.Get();
 }
 
+TESForm* EquipManager::HandSlot(TESForm* apItem, const bool aLeft) noexcept
+{
+    const DefaultObjectManager& defaultObjects = DefaultObjectManager::Get();
+    if (aLeft)
+        return defaultObjects.leftEquipSlot;
+    // Only a weapon takes its own slot: a shield or a torch keeps the hand's slot a take-over always gave it.
+    if (!apItem || apItem->formType != FormType::Weapon)
+        return defaultObjects.rightEquipSlot;
+    if (const auto* pEquipType = Cast<BGSEquipType>(apItem))
+    {
+        auto* pOwnSlot = reinterpret_cast<TESForm*>(pEquipType->unk4); // BGSEquipType::equipSlot
+        if (pOwnSlot && pOwnSlot != defaultObjects.eitherEquipSlot && pOwnSlot != defaultObjects.leftEquipSlot && pOwnSlot != defaultObjects.rightEquipSlot)
+            return pOwnSlot;
+    }
+    return defaultObjects.rightEquipSlot;
+}
+
 void* EquipManager::Equip(Actor* apActor, TESForm* apItem, ExtraDataList* apExtraDataList, int aCount, TESForm* apSlot, bool abQueueEquip, bool abForceEquip, bool abPlaySound, bool abApplyNow)
 {
     TP_THIS_FUNCTION(TEquipInternal, void*, EquipManager, Actor* apActor, TESForm* apItem, ExtraDataList* apExtraDataList, int aCount, TESForm* apSlot, bool abQueueEquip, bool abForceEquip, bool abPlaySound, bool abApplyNow);
     POINTER_SKYRIMSE(TEquipInternal, s_equipFunc, 38894, 37938);
 
     ScopedEquipOverride equipOverride;
+    ScopedOwnEquipOverride ownEquip;
     RecentModelChanges::Note(apActor, RecentModelChanges::Kind::Equip);
 
     spdlog::debug("Call Actor[{:X}]::Equip(), item id: {:X}, extra data? {}, count: {}", apActor->formID, apItem->formID, (bool)apExtraDataList, aCount);
@@ -168,12 +188,22 @@ void* TP_MAKE_THISCALL(EquipHook, EquipManager, Actor* apActor, TESForm* apItem,
     if (!apActor)
         return nullptr;
 
+    // At each weapon removed from an actor the game equips the best one left, now or a frame later, which would take the one in hand off.
+    if (ScopedOwnerInventoryOverride::IsOverriden() && !ScopedOwnEquipOverride::IsOverriden())
+        return nullptr;
+
     const auto pExtension = apActor->GetExtension();
     if (pExtension->IsRemote())
     {
         spdlog::debug("Actor[{:X}]::Equip(), item form id: {:X}", apActor->formID, apItem->formID);
         if (!ScopedEquipOverride::IsOverriden())
-            return nullptr;
+        {
+            // Only the owner's game dresses a copy, except for the cover item this game's own mod puts on it (live-copy-body-cover).
+            if (!BodyCoverItem::MayCopyPutOn(*apActor, apItem, apData->bQueueEquip))
+                return nullptr;
+            if (!apData->bQueueEquip)
+                spdlog::info("BodyCover: copy {:X} puts its cover item on", apActor->formID);
+        }
     }
 
     // Consumables are "equipped" as well. We don't want this to sync, for several reasons.
@@ -243,7 +273,7 @@ void* TP_MAKE_THISCALL(EquipSpellHook, EquipManager, Actor* apActor, TESForm* ap
         EquipmentChangeEvent evt{};
         evt.ActorId = apActor->formID;
         evt.ItemId = apSpell->formID;
-        evt.EquipSlotId = apData->pEquipSlot->formID;
+        evt.EquipSlotId = apData->pEquipSlot ? apData->pEquipSlot->formID : 0;
         evt.IsSpell = true;
 
         QueueEquipmentChange(apActor, std::move(evt));
@@ -268,7 +298,7 @@ void* TP_MAKE_THISCALL(UnEquipSpellHook, EquipManager, Actor* apActor, TESForm* 
         EquipmentChangeEvent evt{};
         evt.ActorId = apActor->formID;
         evt.ItemId = apSpell->formID;
-        evt.EquipSlotId = apData->pEquipSlot->formID;
+        evt.EquipSlotId = apData->pEquipSlot ? apData->pEquipSlot->formID : 0;
         evt.Unequip = true;
         evt.IsSpell = true;
 

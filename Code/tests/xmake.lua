@@ -20,6 +20,17 @@ target("TPTests")
     add_files("../server/RestingPlayers.cpp")
     -- How far a plugin's hour move takes the shared clock (HourMove): plain values in and out.
     add_files("../server/HourMove.cpp")
+    -- When a copy differs from its owner's game (DriftRules): plain values in and out.
+    add_files("../server/DriftRules.cpp")
+    -- The sync audit's book, event matching and rules: plain values in and out.
+    add_files("../server/AuditLedger.cpp")
+    add_files("../server/AuditEvents.cpp")
+    add_files("../server/AuditRules.cpp")
+    add_files("../server/AuditHits.cpp")
+    -- The server's trade rules.
+    add_files("../server/TradeBook.cpp")
+    -- This game's escrow of a trade's exchange.
+    add_files("../client/Services/Generic/TradeEscrow.cpp")
     -- The shared clock, for the hours a sleep adds.
     add_files("../common/DateTime.cpp")
     -- Where a Steam friend's server is reached from: plain values in and out.
@@ -30,11 +41,17 @@ target("TPTests")
     add_files("../client/Services/Generic/SharedSkipClock.cpp")
     -- Where the in-game panel opens and where a laser lands on it: plain numbers in and out.
     add_files("../client/UI/Menu/PanelGeometry.cpp")
+    -- Which bones of a skeleton's flat bone array are a hand's fingers: plain indices in and out.
+    add_files("../client/Games/Skyrim/VR/FingerChains.cpp")
+    -- The session recorder's rules: when it votes, where its host is, how its pieces are named; plain values in and out.
+    add_files("../bot/VoteAlong.cpp", "../bot/HostWhereabouts.cpp", "../bot/RecordingChunks.cpp")
     add_includedirs("../common", "..")
     add_deps("SkyrimEncoding")
     if is_plat("windows") then
         -- SmallDump.h (client) writes minidumps.
         add_syslinks("dbghelp")
+        -- Which faults are caught by the code that runs into them (HandledFault): Windows' own unwind data only.
+        add_files("../client/Helpers/HandledFault.cpp")
         -- The VR banner's pictures are drawn with GDI, in the game's fonts read from its zlib-compressed font library.
         add_files("../client/UI/Banner/BannerPicture.cpp")
         add_syslinks("gdi32", "user32")
@@ -46,6 +63,7 @@ target("TPTests")
     else
         -- Windows minidumps: on Linux this file broke the server's CI build from 2026-10-07 (c5d3236e).
         remove_files("smalldump.cpp")
+        remove_files("handled_fault.cpp")
         remove_files("banner.cpp")
         remove_files("eye_geometry.cpp")
         remove_files("banner_placement.cpp")

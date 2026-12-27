@@ -1,6 +1,7 @@
 #include <TiltedOnlinePCH.h>
 #include <Helpers/Throttle.h>
 #include <Helpers/PerfScope.h>
+#include <Copies/CopyHealthCorrection.h>
 
 #include <Services/ActorValueService.h>
 #include <Services/CombatService.h>
@@ -9,6 +10,7 @@
 #include <Forms/TESNPC.h>
 #include <Games/References.h>
 #include <Components.h>
+#include <Copies/DeadAtOwner.h>
 #include <Systems/InterpolationSystem.h>
 #include <Copies/EpochMiss.h>
 
@@ -145,6 +147,7 @@ void ActorValueService::OnDisconnected(const DisconnectedEvent& acEvent) noexcep
     m_heldHits.clear();
     m_clashes.clear();
     m_healthResends.clear();
+    m_deathResends.clear();
 }
 
 void ActorValueService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcept
@@ -153,9 +156,9 @@ void ActorValueService::OnActorRemoved(const ActorRemovedEvent& acEvent) noexcep
         return;
 
     auto view = m_world.view<FormIdComponent>();
-    const auto it = Utils::FindById<FormIdComponent>(view, acEvent.FormId);
-    if (it)
-        m_world.remove<ActorValuesComponent>(*it);
+    const auto cActorEntity = Utils::FindById<FormIdComponent>(view, acEvent.FormId);
+    if (cActorEntity)
+        m_world.remove<ActorValuesComponent>(*cActorEntity);
 }
 
 namespace
@@ -173,8 +176,8 @@ TiltedPhoques::Map<uint32_t, CopyRevival> s_copyRevivals;
 bool IsAliveAtOwner(const uint32_t aFormId) noexcept
 {
     auto view = World::Get().view<FormIdComponent, RemoteComponent>();
-    const auto it = Utils::FindByFormId(view, aFormId);
-    return it && !view.get<RemoteComponent>(*it).DeadAtOwner;
+    const auto cActorEntity = Utils::FindByFormId(view, aFormId);
+    return cActorEntity && !view.get<RemoteComponent>(*cActorEntity).DeadAtOwner;
 }
 
 /**
@@ -222,7 +225,6 @@ void ActorValueService::OnUpdate(const UpdateEvent& acEvent) noexcept
 
     RunSmallHealthUpdates();
     RunHeldHits();
-    RunDeathStateUpdates();
     RunActorValuesUpdates();
     RunCopyRevivals();
 }
@@ -233,7 +235,7 @@ void ActorValueService::BroadcastActorValues() noexcept
         return;
 
     // Only changes are sent, so a copy that misses one stays wrong until the next change.
-    // A player's health, magicka and stamina are therefore re-sent every three seconds.
+    // A player's health, magicka and stamina, and an NPC's health, are therefore re-sent every three seconds.
     static std::chrono::steady_clock::time_point s_nextRefresh{};
     const auto refreshNow = std::chrono::steady_clock::now();
     const bool cRefresh = refreshNow >= s_nextRefresh;
@@ -286,7 +288,6 @@ void ActorValueService::BroadcastActorValues() noexcept
             }
         }
 
-        // Players only: NPC copies are corrected in OnActorValueChanges, and there are far more of them.
         if (cRefresh && isPlayer)
         {
             for (const uint32_t key : {uint32_t(ActorValueInfo::kHealth), uint32_t(ActorValueInfo::kMagicka), uint32_t(ActorValueInfo::kStamina)})
@@ -295,10 +296,16 @@ void ActorValueService::BroadcastActorValues() noexcept
                 requestMaxValueChanges.Values[key] = pActor->GetActorPermanentValue(key);
             }
         }
+        // A living NPC's health and its most: a copy that drifted from it, as by a blow only its own game saw, is put right (OnActorValueChanges).
+        else if (cRefresh && !pActor->IsDead())
+        {
+            requestValueChanges.Values[ActorValueInfo::kHealth] = pActor->GetActorValue(ActorValueInfo::kHealth);
+            requestMaxValueChanges.Values[ActorValueInfo::kHealth] = pActor->GetActorPermanentValue(ActorValueInfo::kHealth);
+        }
 
         // The server took a blow's change, and something here may have given the health back since.
         // Unchanged, it would not be sent, and the server would stay lower: its number is what a hand-off and a joining player take.
-        // The copies take it only when it is 25 or more away from theirs, as any value.
+        // The copies take it only when the gap is one CopyHealthCorrection puts right, as any value.
         // A small change still waiting to go out would land after it and take the server lower again, so it waits for the next broadcast.
         if (m_healthResends.contains(formIdComponent.Id) && (m_smallHealthChanges.contains(localComponent.Id) || m_smallSpellChanges.contains(localComponent.Id)))
             stillToResend.insert(formIdComponent.Id);
@@ -334,15 +341,15 @@ void ActorValueService::OnHealthChange(const HealthChangeEvent& acEvent) noexcep
 
     auto view = m_world.view<FormIdComponent>();
 
-    const auto hitteeIt = Utils::FindByFormId(view, acEvent.HitteeId);
+    const auto cHitteeEntity = Utils::FindByFormId(view, acEvent.HitteeId);
 
-    if (!hitteeIt)
+    if (!cHitteeEntity)
     {
         spdlog::warn("Health change event form id component not found, form id: {:X}", acEvent.HitteeId);
         return;
     }
 
-    std::optional<uint32_t> serverIdRes = Utils::GetServerId(*hitteeIt);
+    std::optional<uint32_t> serverIdRes = Utils::GetServerId(*cHitteeEntity);
     if (!serverIdRes.has_value())
     {
         // Named, once per actor every 10 s with what it missed meanwhile: a fight logged this ten times a second, saying nobody.
@@ -364,7 +371,7 @@ void ActorValueService::OnHealthChange(const HealthChangeEvent& acEvent) noexcep
             const auto* pBase = pActor ? Cast<TESNPC>(pActor->baseForm) : nullptr;
             spdlog::warn("Health change of {:X} ('{}', base {:X}) not sent: it has no server id{}; {} change(s), {:.1f} health in all, since the last such line",
                          acEvent.HitteeId, pBase ? pBase->fullName.value.AsAscii() : "?", pBase ? pBase->formID : 0,
-                         m_world.all_of<WaitingForAssignmentComponent>(*hitteeIt) ? ", its assignment is still pending" : " and none is pending", unsent.Count, unsent.Delta);
+                         m_world.all_of<WaitingForAssignmentComponent>(*cHitteeEntity) ? ", its assignment is still pending" : " and none is pending", unsent.Count, unsent.Delta);
             unsent = Unsent{cNow + std::chrono::seconds(10)};
         }
         return;
@@ -372,8 +379,10 @@ void ActorValueService::OnHealthChange(const HealthChangeEvent& acEvent) noexcep
 
     uint32_t serverId = serverIdRes.value();
 
-    if (acEvent.DeltaHealth < 0.f && m_world.all_of<LocalComponent>(*hitteeIt))
+    if (acEvent.DeltaHealth < 0.f && m_world.all_of<LocalComponent>(*cHitteeEntity))
         m_healthResends.insert(acEvent.HitteeId);
+    if (acEvent.DeltaHealth < 0.f && m_world.all_of<RemoteComponent>(*cHitteeEntity))
+        NoteHitHere(acEvent.HitteeId);
 
     if (acEvent.DeltaHealth > -1.0f && acEvent.DeltaHealth < 1.0f)
     {
@@ -393,6 +402,33 @@ void ActorValueService::OnHealthChange(const HealthChangeEvent& acEvent) noexcep
     m_transport.Send(requestHealthChange);
 
     spdlog::debug("Sent out delta health through collection: {:X}:{:f}", serverId, acEvent.DeltaHealth);
+}
+
+/**
+ * Note a blow on another game's NPC in this game, so its owner's older health does not undo it (CopyHealthCorrection).
+ *
+ * @param aFormId The copy's form id.
+ */
+void ActorValueService::NoteHitHere(const uint32_t aFormId) noexcept
+{
+    // Old entries only matter for a second and a half; a fight with many copies keeps the map small this way.
+    if (m_hitsHere.size() > 256)
+        m_hitsHere.clear();
+    m_hitsHere[aFormId] = std::chrono::steady_clock::now();
+}
+
+/**
+ * Count the seconds since a blow on a copy in this game.
+ *
+ * @param aFormId The copy's form id.
+ * @return The seconds; a large number when none was noted.
+ */
+float ActorValueService::SecondsSinceHitHere(const uint32_t aFormId) const noexcept
+{
+    const auto cHit = m_hitsHere.find(aFormId);
+    if (cHit == m_hitsHere.end())
+        return 1e9f;
+    return std::chrono::duration<float>(std::chrono::steady_clock::now() - cHit->second).count();
 }
 
 void ActorValueService::RunSmallHealthUpdates() noexcept
@@ -430,19 +466,21 @@ void ActorValueService::RunSmallHealthUpdates() noexcept
     m_smallSpellChanges.clear();
 }
 
+/**
+ * Tell the server of each actor this game runs that died or came back to life since the last update.
+ * It is called every update right before the actors' places are sent: a dead body's is up to a metre above where it stood (AnimationSystem::SerializeMovement).
+ * A copy moved there before it hears of the death stands in the air for a moment.
+ */
 void ActorValueService::RunDeathStateUpdates() noexcept
 {
-    static Throttle s_sendThrottle(250ms);
-    if (!s_sendThrottle.TakeTurn())
-        return;
-
     auto localView = m_world.view<FormIdComponent, LocalComponent>();
 
     for (auto entity : localView)
     {
         const auto& formIdComponent = localView.get<FormIdComponent>(entity);
         Actor* const pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
-        if (!pActor)
+        // One about to die is reported once it is dead, not as alive in between.
+        if (!pActor || pActor->IsAboutToDie())
             continue;
 
         auto& localComponent = localView.get<LocalComponent>(entity);
@@ -455,15 +493,59 @@ void ActorValueService::RunDeathStateUpdates() noexcept
             if (ActorExtension* pExtension = pActor->GetExtension())
                 pExtension->RevivedSinceDeath = !isDead;
             spdlog::info("Death sync: local actor {:X} is now {}, telling the server", pActor->formID, isDead ? "dead" : "alive");
-
-            RequestDeathStateChange requestChange;
-            requestChange.Id = localComponent.Id;
-            requestChange.OwnershipEpoch = localComponent.OwnershipEpoch;
-            requestChange.IsDead = isDead;
-
-            m_transport.Send(requestChange);
+            SendDeathState(localComponent, isDead);
         }
     }
+}
+
+/**
+ * Tell the server that an actor this game runs is dead or alive.
+ *
+ * @param acLocal The actor's local component, which holds its server id and ownership epoch.
+ * @param aIsDead True for a death, false for a life.
+ */
+void ActorValueService::SendDeathState(const LocalComponent& acLocal, const bool aIsDead) noexcept
+{
+    RequestDeathStateChange requestChange;
+    requestChange.Id = acLocal.Id;
+    requestChange.OwnershipEpoch = acLocal.OwnershipEpoch;
+    requestChange.IsDead = aIsDead;
+
+    m_transport.Send(requestChange);
+}
+
+/**
+ * Send again the death of an NPC this game runs, when another player's blow lands on it already dead here.
+ * This is a guard: that player's copy can still stand, and the death it missed reaches it this way, whatever lost it.
+ * A flurry of blows sends it at most once a second per NPC.
+ *
+ * @param apActor The NPC, dead here before the blow.
+ * @param aServerId Its server id.
+ * @param aAttackerPlayerId The player whose blow landed.
+ */
+void ActorValueService::ResendDeathAfterBlow(Actor* apActor, const uint32_t aServerId, const uint32_t aAttackerPlayerId) noexcept
+{
+    const ActorExtension* pExtension = apActor->GetExtension();
+    if (!pExtension || pExtension->IsPlayer() || pExtension->IsRemote())
+        return;
+
+    auto view = m_world.view<LocalComponent>();
+    const auto cEntity = Utils::FindById<LocalComponent>(view, aServerId);
+    if (!cEntity)
+        return;
+
+    constexpr auto cResendGap = std::chrono::seconds(1);
+    const auto cNow = std::chrono::steady_clock::now();
+    auto& nextResend = m_deathResends[apActor->formID];
+    if (cNow < nextResend)
+        return;
+    nextResend = cNow + cResendGap;
+
+    // The local component holds the state this game last sent to the server, or was given by it.
+    const LocalComponent& local = view.get<LocalComponent>(*cEntity);
+    spdlog::info("Death sync: player {}'s blow on NPC {:X} (server id {:X}), dead here in its owner's game (player {}); the server last had it {}; its death sent again (guard)",
+                 aAttackerPlayerId, apActor->formID, aServerId, m_transport.GetLocalPlayerId(), local.IsDead ? "dead" : "alive");
+    SendDeathState(local, true);
 }
 
 void ActorValueService::RunActorValuesUpdates() noexcept
@@ -623,7 +705,9 @@ void ActorValueService::ApplyHealthChange(const NotifyHealthChangeBroadcast& acM
     }
     // Nor does a health value alone kill an NPC copy: its owner's death word does (OnDeathStateChange).
     // Killed here while its owner's actor lived on, the copy lay dead where it fell while the real one fought on.
-    else if (IsNpcCopy(pActor) && newHealth < kNpcCopyHealthFloor)
+    // One already dead is left at what it has: any health would stand its body up.
+    // One about to die still counts as living: with none left, the game would kill it here instead of on its main thread.
+    else if (IsNpcCopy(pActor) && (!pActor->IsDead() || pActor->IsAboutToDie()) && newHealth < kNpcCopyHealthFloor)
     {
         SayNpcCopyKeptUp(pActor, newHealth);
         newHealth = kNpcCopyHealthFloor;
@@ -633,6 +717,7 @@ void ActorValueService::ApplyHealthChange(const NotifyHealthChangeBroadcast& acM
     // Only here: on a copy, the sender can be the game that runs it, reporting a blow of its own NPC.
     const ActorExtension* pHitExtension = pActor->GetExtension();
     const bool cBlowHere = acMessage.DeltaHealth < 0.f && pHitExtension && !pHitExtension->IsRemote();
+    const bool cDeadBeforeBlow = pActor->IsDead();
     if (cBlowHere)
         m_healthResends.insert(pActor->formID);
     t_blowAttacker = cBlowHere && acMessage.AttackerPlayerId ? PlayerCopyFormId(acMessage.AttackerPlayerId) : 0;
@@ -657,28 +742,23 @@ void ActorValueService::ApplyHealthChange(const NotifyHealthChangeBroadcast& acM
                      health, pActor->IsDead() ? ", already dead" : "", pActor->parentCell ? "" : ", in no cell here", pActor->GetNiNode() ? "" : ", no 3D here");
     }
 
+    // Another player hits a body that is dead here: their copy of it may still stand.
+    if (cBlowHere && cDeadBeforeBlow && acMessage.AttackerPlayerId)
+        ResendDeathAfterBlow(pActor, acMessage.Id, acMessage.AttackerPlayerId);
+
     if (!pActor->IsDead() && health <= 0.f)
     {
-        ActorExtension* pExtension = pActor->GetExtension();
+        // Repeated kills only disturb the ragdoll and recovery of one that refuses to die, as an essential NPC does.
+        constexpr uint32_t cMostRefusals = 3;
+        const ActorExtension* pExtension = pActor->GetExtension();
         // Players should never be killed.
         // Nor should an actor that is bleeding out: that downed state is recoverable, and essential NPCs stay there.
-        if (pExtension && !pExtension->IsPlayer() && !pActor->actorState.IsBleedingOut())
+        if (pExtension && !pExtension->IsPlayer() && !pActor->actorState.IsBleedingOut() && pExtension->RefusedKills < cMostRefusals)
         {
-            // An essential NPC refuses to die, so IsDead() stays false and every later health broadcast would try again.
-            // After three refusals the actor is left to its owner; repeated kills only disturb its ragdoll and recovery.
-            static TiltedPhoques::Map<uint32_t, uint32_t> s_refused;
-            auto& refusals = s_refused[pActor->formID];
-            if (refusals < 3)
-            {
-                pActor->Kill();
-                if (pActor->IsDead())
-                {
-                    s_refused.erase(pActor->formID);
-                    spdlog::info("Death sync: health broadcast killed actor {:X}", pActor->formID);
-                }
-                else if (++refusals == 3)
-                    spdlog::warn("Death sync: actor {:X} refuses to die (essential, or protected); leaving it to its owner", pActor->formID);
-            }
+            spdlog::info("Death sync: a health broadcast kills actor {:X}", pActor->formID);
+            pActor->Kill();
+            // About to die, it fights no one back.
+            return;
         }
     }
 
@@ -695,23 +775,11 @@ void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMes
 {
     auto view = m_world.view<FormIdComponent, RemoteComponent>();
 
-    // Separated from the epoch test so a stale epoch can be told apart from a character we simply do not have.
-    const auto itor = Utils::FindById<RemoteComponent>(view, acMessage.Id);
-
-    if (itor)
-    {
-        const auto& remoteFound = view.get<RemoteComponent>(*itor);
-        if (acMessage.OwnershipEpoch == 0 || remoteFound.OwnershipEpoch != acMessage.OwnershipEpoch)
-        {
-            ReportEpochMiss("an actor value change", acMessage.Id, acMessage.OwnershipEpoch, remoteFound.OwnershipEpoch);
-            return;
-        }
-    }
-
-    if (!itor)
+    const auto cActorEntity = Utils::FindById<RemoteComponent>(view, acMessage.Id);
+    if (!cActorEntity || IsFromOtherEpoch("an actor value change", acMessage.Id, acMessage.OwnershipEpoch, view.get<RemoteComponent>(*cActorEntity).OwnershipEpoch))
         return;
 
-    auto& formIdComponent = view.get<FormIdComponent>(*itor);
+    auto& formIdComponent = view.get<FormIdComponent>(*cActorEntity);
     Actor* const pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
 
     if (!pActor)
@@ -745,12 +813,11 @@ void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMes
             if (!isRemotePlayer)
             {
                 // An NPC's health here is only the sum of the damage deltas that arrived, so it drifts when one is lost.
-                // Only a gap that matters is corrected: the delta path carries deaths, and the two would fight every frame.
+                // Its owner sends it again every 3 s (BroadcastActorValues); which gaps are put right is CopyHealthCorrection's.
                 // Corrections are logged, to show whether deltas are being dropped.
                 const float current = pActor->GetActorValue(ActorValueInfo::kHealth);
-                const float gap = std::abs(current - value);
-                constexpr float cWorthCorrecting = 25.f;
-                if (gap < cWorthCorrecting)
+                const auto cTarget = CopyHealthCorrection::Target(current, value, kNpcCopyHealthFloor, SecondsSinceHitHere(pActor->formID));
+                if (!cTarget)
                     continue;
 
                 static std::chrono::steady_clock::time_point s_nextSaid{};
@@ -763,12 +830,9 @@ void ActorValueService::OnActorValueChanges(const NotifyActorValueChanges& acMes
 
                 // A number alone does not kill a copy (ApplyHealthChange): with no death played it would stay on its feet.
                 if (value < kNpcCopyHealthFloor)
-                {
                     SayNpcCopyKeptUp(pActor, value);
-                    value = kNpcCopyHealthFloor;
-                }
 
-                pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, value);
+                pActor->ForceActorValue(ActorValueOwner::ForceMode::DAMAGE, ActorValueInfo::kHealth, *cTarget);
                 continue;
             }
 
@@ -800,23 +864,11 @@ void ActorValueService::OnActorMaxValueChanges(const NotifyActorMaxValueChanges&
 {
     auto view = m_world.view<FormIdComponent, RemoteComponent>();
 
-    // Separated from the epoch test so a stale epoch can be told apart from a character we simply do not have.
-    const auto it = Utils::FindById<RemoteComponent>(view, acMessage.Id);
-
-    if (it)
-    {
-        const auto& remoteFound = view.get<RemoteComponent>(*it);
-        if (acMessage.OwnershipEpoch == 0 || remoteFound.OwnershipEpoch != acMessage.OwnershipEpoch)
-        {
-            ReportEpochMiss("a health broadcast", acMessage.Id, acMessage.OwnershipEpoch, remoteFound.OwnershipEpoch);
-            return;
-        }
-    }
-
-    if (!it)
+    const auto cActorEntity = Utils::FindById<RemoteComponent>(view, acMessage.Id);
+    if (!cActorEntity || IsFromOtherEpoch("a health broadcast", acMessage.Id, acMessage.OwnershipEpoch, view.get<RemoteComponent>(*cActorEntity).OwnershipEpoch))
         return;
 
-    auto& formIdComponent = view.get<FormIdComponent>(*it);
+    auto& formIdComponent = view.get<FormIdComponent>(*cActorEntity);
     Actor* pActor = Cast<Actor>(TESForm::GetById(formIdComponent.Id));
 
     if (!pActor)
@@ -838,18 +890,9 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
     // A copy still waiting to be made, or for its 3D, has no form id yet or no body to kill, but it must not miss the death.
     auto view = m_world.view<RemoteComponent>();
 
-    // Separated from the epoch test so a stale epoch can be told apart from a character we simply do not have.
-    const auto it = Utils::FindById<RemoteComponent>(view, acMessage.Id);
-
-    if (it)
-    {
-        const auto& remoteFound = view.get<RemoteComponent>(*it);
-        if (acMessage.OwnershipEpoch == 0 || remoteFound.OwnershipEpoch != acMessage.OwnershipEpoch)
-        {
-            ReportEpochMiss("a death state change", acMessage.Id, acMessage.OwnershipEpoch, remoteFound.OwnershipEpoch);
-            return;
-        }
-    }
+    const auto cActorEntity = Utils::FindById<RemoteComponent>(view, acMessage.Id);
+    if (cActorEntity && IsFromOtherEpoch("a death state change", acMessage.Id, acMessage.OwnershipEpoch, view.get<RemoteComponent>(*cActorEntity).OwnershipEpoch))
+        return;
 
     // Every exit below logs why: "no copy here", "no actor" and "already dead here" are different bugs.
     // Rate limited; a death arrives once per actor, so this is a handful of lines per session.
@@ -863,19 +906,19 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
         spdlog::info("Death sync: {} for server id {:X} arrived and was not applied: {}", acMessage.IsDead ? "a death" : "a revival", acMessage.Id, acpWhy);
     };
 
-    if (!it)
+    if (!cActorEntity)
     {
         say("no copy of that character here");
         return;
     }
 
     // Kept even when the copy is already in that state here: the corpse placement waits for this word.
-    auto& remote = view.get<RemoteComponent>(*it);
-    remote.DeadAtOwner = acMessage.IsDead;
+    auto& remote = view.get<RemoteComponent>(*cActorEntity);
+    DeadAtOwner::Set(remote, nullptr, acMessage.IsDead);
 
     // A life sent here is its owner's revive, which the server now marks (RevivedSinceDeath); a death clears that.
     // The copy is killed or brought back once it has its 3D, from its spawn request (CharacterService::RunRemoteUpdates).
-    if (auto* pWaiting = m_world.try_get<WaitingFor3D>(*it))
+    if (auto* pWaiting = m_world.try_get<WaitingFor3D>(*cActorEntity))
     {
         pWaiting->SpawnRequest.RevivedSinceDeath = !acMessage.IsDead;
         pWaiting->SpawnRequest.IsDead = acMessage.IsDead;
@@ -884,7 +927,7 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
         return;
     }
 
-    const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(*it);
+    const auto* pFormIdComponent = m_world.try_get<FormIdComponent>(*cActorEntity);
     if (!pFormIdComponent)
     {
         say("its copy has no actor in the game");
@@ -906,11 +949,17 @@ void ActorValueService::OnDeathStateChange(const NotifyDeathStateChange& acMessa
 
     // Kept here too, so that the mark goes with the character if this game announces it again.
     pExtension->RevivedSinceDeath = !acMessage.IsDead;
+    DeadAtOwner::SetOnActor(pActor, acMessage.IsDead);
 
     if (pActor->IsDead() != acMessage.IsDead)
     {
-        acMessage.IsDead ? pActor->Kill() : pActor->Respawn();
-        spdlog::info("Death sync: remote actor {:X} set {} by its owner (now dead: {})", pActor->formID, acMessage.IsDead ? "dead" : "alive", pActor->IsDead());
+        if (acMessage.IsDead)
+            pActor->Kill();
+        else
+        {
+            pActor->Respawn();
+            spdlog::info("Death sync: remote actor {:X} set alive by its owner (now dead: {})", pActor->formID, pActor->IsDead());
+        }
     }
     else
     {

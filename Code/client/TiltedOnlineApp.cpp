@@ -2,6 +2,7 @@
 #include <BuildVersion.h>
 
 #include <TiltedOnlineApp.h>
+#include <Games/Skyrim/MainLoop.h>
 
 #include <DInputHook.hpp>
 #include <dinput.h>
@@ -200,6 +201,7 @@ static void LogPluginVersions() noexcept
 #ifdef SKYRIMVR
 // RenderPassWatch.cpp: hooks the list draw the first time the map is open, after every SKSE plugin has loaded.
 void InstallDrawListCheck() noexcept;
+#include <ActivateEntryWatch.h> // TEMPORARY (T-242)
 #endif
 #ifndef SKYRIMVR
 // BSInputDeviceManager.cpp: hooks the device poll at the first update, after every SKSE plugin has loaded.
@@ -249,9 +251,7 @@ TiltedOnlineApp::~TiltedOnlineApp() = default;
 
 void* TiltedOnlineApp::GetMainAddress() const
 {
-    POINTER_SKYRIMSE(void, winMain, 36544, 36544);
-
-    return winMain.GetPtr();
+    return MainLoop::FindWinMain();
 }
 
 bool TiltedOnlineApp::BeginMain()
@@ -262,6 +262,7 @@ bool TiltedOnlineApp::BeginMain()
 
 #ifdef SKYRIMVR
     // Nothing else starts SKSE VR; it must load here, not in RunTiltedInit (see main.cpp).
+    ActivateEntryWatch::RecordOurEntryJump(); // TEMPORARY (T-242)
     LoadScriptExtender();
 #endif
 
@@ -305,6 +306,9 @@ void TiltedOnlineApp::Update()
         s_engineFixesLogged = true;
         LogEngineFixes7();
         LogPluginVersions();
+#ifdef SKYRIMVR // TEMPORARY (T-242)
+        ActivateEntryWatch::LogJumpsAfterPlugins(); // TEMPORARY (T-242)
+#endif // TEMPORARY (T-242)
     }
 #ifdef SKYRIMVR
     InstallDrawListCheck();

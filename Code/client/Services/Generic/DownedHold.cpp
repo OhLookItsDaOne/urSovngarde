@@ -32,7 +32,7 @@ bool IsHeldDownStandUp(const Actor* apActor, const uint32_t aState) noexcept
 
 /**
  * The game's Actor::SetLifeState, refusing only the stand-up of this game's player while its down holds.
- * A copy's death before its 3D step is noted for the log (SpawnDeathDiag).
+ * A copy's death before its 3D step, or without its owner's word, is noted for the log (SpawnDeathDiag).
  *
  * @param apThis The actor whose life state changes.
  * @param aState The life state it is given.
@@ -54,7 +54,7 @@ namespace DownedHold
 {
 /**
  * Say whether the player's down holds now.
- * PlayerService sets it while the player is down and waiting, and clears it the moment a revive, a respawn or a loaded save ends the down.
+ * PlayerService sets it while the player is down and waiting, and clears it the moment a revive, a respawn, a loaded save or a lost connection ends the down.
  *
  * @param aHolds True while only a revive, giving up, the end of the wait or a fallen party may end the down.
  */

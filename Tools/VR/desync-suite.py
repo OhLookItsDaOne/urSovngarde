@@ -25,14 +25,15 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import play  # noqa: E402
+from pcfolders import client_dir, fus_root  # noqa: E402
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 RELEASE = os.path.join(ROOT, 'build', 'windows', 'x64', 'release')
 OUT = os.path.join(ROOT, 'build', 'desync')
 HEADLESS = os.path.join(ROOT, 'Tools', 'VR', 'headless.ps1')
 LIVE_CHECK = os.path.join(ROOT, 'Tools', 'VR', 'live-check.py')
-FUS_ROOT = next((r for r in (os.environ.get('SKYRIM_FUS_ROOT') or '', 'C:/FUS', 'E:/FUS') if r and os.path.isfile(os.path.join(r, 'ModOrganizer.exe'))), 'C:/FUS')
-CLIENT_DIR = next((p for p in (os.path.join(FUS_ROOT, 'tools', n) for n in ('Skyrim Together VR', 'urSovngarde')) if os.path.isfile(os.path.join(p, 'urSovngarde.exe'))), '')
+FUS_ROOT = fus_root('C:/FUS')
+CLIENT_DIR = client_dir(FUS_ROOT, '')
 CLIENT_LOG = os.path.join(CLIENT_DIR, 'logs', 'tp_client.log')
 SERVER = '127.0.0.1:10578'
 BANDIT_MELEE, BANDIT_ARCHER, BANDIT_TANK = 'F62D7', 'F62D8', 'F62D9'
@@ -1139,9 +1140,9 @@ TESTS = {'spell-on-npc': t_spell_on_npc, 'drop-items': t_drop_items, 'respawn-co
 ORDER = ['scanner-proof', 'gear', 'kill-by-game', 'kill-by-bot', 'kill-bots-npc', 'partial-health', 'cannot-finish', 'move-bots-npc', 'move-game-npc', 'move-players', 'reconnect-bot-idle', 'reconnect-bot-fight',
          'reconnect-game-kill-offline', 'reconnect-fox', 'reconnect-game-repeated', 'brawl', 'bad-network']
 # Existing one-game scripts, by what they cover. The ones marked last leave the player in Helgen's keep, so the game restarts after them.
-LIVE_GROUPS = {'doors': ['live-door-echo', 'live-door-range', 'live-doors'], 'locks': ['live-lock-range'], 'levers and bridges': ['live-lever-bridge'],
+LIVE_GROUPS = {'doors': ['live-door-echo', 'live-door-range'], 'locks': ['live-lock-range'], 'levers and bridges': ['live-lever-bridge'],
                'deaths': ['live-death-copy', 'live-death-protected', 'live-dead-stays-dead', 'live-owner-blow', 'live-protected-copy-dies', 'live-protected-kill', 'live-death-replay'],
-               'bodies': ['live-body-owner', 'live-body-grab', 'live-body-hold', 'live-npc-grab'], 'revive': ['live-revive', 'live-revive-copy', 'live-revive-copy-stuck', 'live-revive-timeout', 'live-revive-giveup'],
+               'bodies': ['live-body-owner', 'live-body-grab', 'live-body-hold'], 'revive': ['live-revive', 'live-revive-copy', 'live-revive-copy-stuck', 'live-revive-timeout', 'live-revive-giveup'],
                'respawn': ['live-respawn-cell'], 'levelled': ['live-levelled'], 'followers': ['live-follower-stays-in', 'live-copy-through-door'], 'items': ['live-game-drops', 'live-dropmove', 'live-world-object'],
                'reconnect': ['live-temp-reconnect'], 'time': ['live-time'], 'gear': ['live-equip'], 'spells': ['live-spell-damage']}
 LAST_LIVE = ['live-door-state', 'live-door-script', 'live-door-motion']

@@ -1,6 +1,10 @@
 #include <Services/ObjectService.h>
+#include <Services/SyncedObjects.h>
+#include <Services/AuditService.h>
+#include <AuditKinds.h>
 
 #include <World.h>
+#include <Helpers/GameScreens.h>
 #include <Components.h>
 #include <Events/DisconnectedEvent.h>
 #include <Events/UpdateEvent.h>
@@ -25,6 +29,7 @@
 #include <Structs/DoorState.h>
 
 #include <PlayerCharacter.h>
+#include <Copies/Takeover.h>
 #include <Games/ActorExtension.h>
 #include <Games/Skyrim/Interface/UI.h>
 #include <Forms/TESObjectCELL.h>
@@ -39,6 +44,45 @@
 // The states travel as the game's own numbers.
 static_assert(DoorState::kOpen == TESObjectREFR::kOpen && DoorState::kOpening == TESObjectREFR::kOpening && DoorState::kClosed == TESObjectREFR::kClosed &&
               DoorState::kClosing == TESObjectREFR::kClosing && DoorState::kNone == TESObjectREFR::kNone);
+
+namespace
+{
+/**
+ * Find the id the server knows a reference's cell by, to name where an activation or a lock change happened.
+ *
+ * @param aModSystem The plugins this game and the server share.
+ * @param acObject The reference.
+ * @param aCellId Set to the cell's server id when it is found.
+ * @return False, with an error logged, when the reference has no cell or the server does not know its cell's plugin.
+ */
+bool FindServerCellId(const ModSystem& aModSystem, const TESObjectREFR& acObject, GameId& aCellId) noexcept
+{
+    TESObjectCELL* pCell = acObject.GetParentCellEx();
+    if (!pCell)
+    {
+        spdlog::error("Activated object has no parent cell: {:X}", acObject.formID);
+        return false;
+    }
+
+    if (!aModSystem.GetServerModId(pCell->formID, aCellId))
+    {
+        spdlog::error("Server cell id not found for cell form id {:X}", pCell->formID);
+        return false;
+    }
+
+    return true;
+}
+/**
+ * Tell the sync audit what this game did with another game's activation.
+ *
+ * @param acMessage The activation.
+ * @param aOutcome Done, refused or not shown here.
+ */
+void NoteActivationReplay(const NotifyActivate& acMessage, const int64_t aOutcome) noexcept
+{
+    AuditService::NoteEvent(AuditKinds::kActivation, AuditKinds::PackGameId(acMessage.Id.ModId, acMessage.Id.BaseId), acMessage.ActivatorId, {aOutcome});
+}
+} // namespace
 
 ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher, TransportService& aTransport)
     : m_world(aWorld)
@@ -61,14 +105,20 @@ ObjectService::ObjectService(World& aWorld, entt::dispatcher& aDispatcher, Trans
     EventDispatcherManager::Get()->activateEvent.RegisterSink(this);
 }
 
-bool IsPlayerHome(const TESObjectCELL* pCell) noexcept
+/**
+ * Tell whether a cell is a player home: its contents are not synced, unless the server says so, as chests there are the player's own storage.
+ *
+ * @param apCell The cell.
+ * @return True for a cell in the no-reset zone, but for one known exception.
+ */
+bool IsPlayerHome(const TESObjectCELL* apCell) noexcept
 {
-    if (pCell && pCell->loadedCellData && pCell->loadedCellData->encounterZone)
+    if (apCell && apCell->loadedCellData && apCell->loadedCellData->encounterZone)
     {
         // Only return true if cell has the NoResetZone encounter zone
-        if (pCell->loadedCellData->encounterZone->formID == 0xf90b1)
+        if (apCell->loadedCellData->encounterZone->formID == 0xf90b1)
         {
-            switch (pCell->formID)
+            switch (apCell->formID)
             {
             case 0xeec55: // one known exception: Sinderion's Field Lab
                 return false;
@@ -80,9 +130,11 @@ bool IsPlayerHome(const TESObjectCELL* pCell) noexcept
     return false;
 }
 
-// Find each loaded faction's containers for a jailed player's belongings and stolen items.
-// Do not sync them: each player's items must stay separate (#700).
-// Only compare the container pointers; never read through them.
+/**
+ * Find each loaded faction's containers for a jailed player's belongings and stolen items, which are never synced: each player's items stay apart (#700).
+ *
+ * @return The containers; only compared by address, never read through.
+ */
 Set<const TESObjectREFR*> GetPlayerStashContainers() noexcept
 {
     Set<const TESObjectREFR*> containers{};
@@ -106,6 +158,13 @@ Set<const TESObjectREFR*> GetPlayerStashContainers() noexcept
     return containers;
 }
 
+/**
+ * Tell whether a door or container is synced between the games.
+ *
+ * @param apObject The object.
+ * @param acPlayerStashContainers The stash containers (GetPlayerStashContainers).
+ * @return False for a stash container and the quest chests that take the player's whole inventory.
+ */
 bool ShouldSyncObject(const TESObjectREFR* apObject, const Set<const TESObjectREFR*>& acPlayerStashContainers) noexcept
 {
     if (!apObject)
@@ -132,6 +191,7 @@ void ObjectService::OnDisconnected(const DisconnectedEvent&) noexcept
     m_enableChanges.clear();
     m_enableWaiting.clear();
     m_doorsMovedHere.clear();
+    m_lockKnown.clear();
 }
 
 void ObjectService::OnCellChange(const CellChangeEvent& acEvent) noexcept
@@ -232,6 +292,9 @@ void ObjectService::OnAssignObjectsResponse(const AssignObjectsResponse& acMessa
                 pObject->LockChange();
             }
         }
+        // The lock as it is now, after the server's state was applied or kept: a cell reset or a change made elsewhere leaves nothing stale behind.
+        const Lock* pLockNow = pObject->GetLock();
+        m_lockKnown[pObject->formID] = LockSendRules::LockState{pLockNow && pLockNow->IsLocked(), pLockNow ? static_cast<int32_t>(pLockNow->lockLevel) : 0};
 
         // A door used in another game while this one was away is set to the state the server last passed on.
         // It comes even when this game is the first in the cell: the door may have been used from the next cell over.
@@ -278,10 +341,10 @@ entt::entity ObjectService::CreateObjectEntity(const uint32_t acFormId, const ui
 {
     const auto view = m_world.view<FormIdComponent, ObjectComponent>();
 
-    const auto it = Utils::FindById<ObjectComponent>(view, acServerId);
+    const auto cObjectEntity = Utils::FindById<ObjectComponent>(view, acServerId);
 
-    if (it)
-        return *it;
+    if (cObjectEntity)
+        return *cObjectEntity;
 
     entt::entity entity = m_world.create();
     spdlog::debug("Created object entity, server id: {:X}, form id {:X}", acServerId, acFormId);
@@ -292,23 +355,40 @@ entt::entity ObjectService::CreateObjectEntity(const uint32_t acFormId, const ui
     return entity;
 }
 
+/**
+ * An activation in this game: run it when it was held back to be run here, and send it when one of this game's own actors made it.
+ * A copy's activation is not sent, as its owner's game reports its own.
+ * An activation whose object or user the game deleted before this update is dropped.
+ *
+ * @param acEvent The activation: the object, who used it, and a door's state before it.
+ */
 void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
 {
+    // Gone already when the activation deleted it, as picking up an item does: its memory may hold something else by now.
+    TESObjectREFR* pObject = TESObjectREFR::GetByHandle(acEvent.Object.Handle);
+    Actor* pActivator = Cast<Actor>(TESObjectREFR::GetByHandle(acEvent.Activator.Handle));
+    if (!pObject || !pActivator)
+    {
+        spdlog::info("Activation of {:X} by {:X} not handled: the game deleted {} before the client's update", acEvent.Object.FormId, acEvent.Activator.FormId,
+                     pObject ? "its user" : "the object");
+        return;
+    }
+
     if (acEvent.ActivateFlag)
     {
-        acEvent.pObject->Activate(acEvent.pActivator, acEvent.Unk1, acEvent.pObjectToGet, acEvent.Count, acEvent.DefaultProcessing);
+        pObject->Activate(pActivator, acEvent.Unk1, acEvent.pObjectToGet, acEvent.Count, acEvent.DefaultProcessing);
     }
 
     if (!m_transport.IsConnected())
         return;
 
     // A temporary reference exists only in this game, and its id means nothing in the others.
-    if (acEvent.pObject->IsTemporary())
+    if (pObject->IsTemporary())
         return;
 
     // A locked object opens the lockpicking menu, not itself, so its activation is not sent.
     // Only the locked bit counts: a leveled lock keeps its flag once unlocked, and that door's openings were never sent.
-    if (Lock* pLock = acEvent.pObject->GetLock())
+    if (Lock* pLock = pObject->GetLock())
     {
         if (pLock->IsLocked())
             return;
@@ -316,59 +396,52 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
 
     ActivateRequest request;
 
-    if (!m_world.GetModSystem().GetServerModId(acEvent.pObject->formID, request.Id))
+    if (!m_world.GetModSystem().GetServerModId(pObject->formID, request.Id))
     {
-        spdlog::error("Server form id not found for object form id {:X}", acEvent.pObject->formID);
+        spdlog::error("Server form id not found for object form id {:X}", pObject->formID);
         return;
     }
 
-    TESObjectCELL* pCell = acEvent.pObject->GetParentCellEx();
-    if (!pCell)
-    {
-        spdlog::error("Activated object has no parent cell: {:X}", acEvent.pObject->formID);
+    if (!FindServerCellId(m_world.GetModSystem(), *pObject, request.CellId))
         return;
-    }
-
-    if (!m_world.GetModSystem().GetServerModId(pCell->formID, request.CellId))
-    {
-        spdlog::error("Server cell id not found for cell form id {:X}", pCell->formID);
-        return;
-    }
 
     auto view = m_world.view<FormIdComponent>();
-    const auto pEntity = Utils::FindById<FormIdComponent>(view, acEvent.pActivator->formID);
+    const auto cActivatorEntity = Utils::FindById<FormIdComponent>(view, pActivator->formID);
 
-    if (!pEntity)
+    if (!cActivatorEntity)
     {
-        // spdlog::error("Activator entity not found for form id {:X}", acEvent.pActivator->formID);
+        // spdlog::error("Activator entity not found for form id {:X}", pActivator->formID);
         return;
     }
 
     // Only this game's own actors: a remote copy's activation replays its owner's, and sending it back repeats it there.
-    if (!m_world.all_of<LocalComponent>(*pEntity))
+    if (!m_world.all_of<LocalComponent>(*cActivatorEntity))
     {
-        spdlog::info("Activation of {:X} by {:X}, another game's actor, not sent: its owner reports its own", acEvent.pObject->formID, acEvent.pActivator->formID);
+        // Kept for when this game gains the NPC: a copy that sat down here can sit by its graph alone (Takeover::NoteGainedInFurniture).
+        if (pObject->baseForm && pObject->baseForm->formType == FormType::Furniture)
+            Takeover::NoteCopyFurniture(pActivator->formID, pObject->formID);
+        spdlog::info("Activation of {:X} by {:X}, another game's actor, not sent: its owner reports its own", pObject->formID, pActivator->formID);
         return;
     }
 
     // A door whose activation a script blocks (BlockActivation) does not move here, so the other games must not open it either.
     // The script's own Activate with default processing only does move it, block or not, so that one is sent.
-    const bool cDoor = acEvent.pObject->baseForm && acEvent.pObject->baseForm->formType == FormType::Door;
+    const bool cDoor = pObject->baseForm && pObject->baseForm->formType == FormType::Door;
     if (cDoor && !acEvent.DefaultProcessing && acEvent.ActivationBlocked)
     {
         // A script can turn its door away again and again, so each door says so at most every 5 s.
         static Map<uint32_t, std::chrono::steady_clock::time_point> s_lastBlockedLog;
         const auto cNow = std::chrono::steady_clock::now();
-        auto& last = s_lastBlockedLog[acEvent.pObject->formID];
+        auto& last = s_lastBlockedLog[pObject->formID];
         if (cNow - last >= std::chrono::seconds(5))
         {
             last = cNow;
-            spdlog::info("Door {:X} activated by {:X}, but a script blocks its activation; not sent", acEvent.pObject->formID, acEvent.pActivator->formID);
+            spdlog::info("Door {:X} activated by {:X}, but a script blocks its activation; not sent", pObject->formID, pActivator->formID);
         }
         return;
     }
 
-    std::optional<uint32_t> serverIdRes = Utils::GetServerId(*pEntity);
+    std::optional<uint32_t> serverIdRes = Utils::GetServerId(*cActivatorEntity);
     if (!serverIdRes.has_value())
         return;
 
@@ -376,10 +449,11 @@ void ObjectService::OnActivate(const ActivateEvent& acEvent) noexcept
     request.PreActivationOpenState = acEvent.PreActivationOpenState;
 
     m_transport.Send(request);
+    AuditService::NoteEvent(AuditKinds::kActivation, AuditKinds::PackGameId(request.Id.ModId, request.Id.BaseId), request.ActivatorId, {AuditKinds::kEventDone});
 
-    if (acEvent.pObject->baseForm && acEvent.pObject->baseForm->formType == FormType::Door)
-        spdlog::info("Door {:X} ({:X}:{:X}) activated by {:X} from state {}; sent to the players in cell {:X}:{:X}", acEvent.pObject->formID, request.Id.ModId, request.Id.BaseId,
-                     acEvent.pActivator->formID, static_cast<int>(acEvent.PreActivationOpenState), request.CellId.ModId, request.CellId.BaseId);
+    if (pObject->baseForm && pObject->baseForm->formType == FormType::Door)
+        spdlog::info("Door {:X} ({:X}:{:X}) activated by {:X} from state {}; sent to the players in cell {:X}:{:X}", pObject->formID, request.Id.ModId, request.Id.BaseId,
+                     pActivator->formID, static_cast<int>(acEvent.PreActivationOpenState), request.CellId.ModId, request.CellId.BaseId);
 }
 
 void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
@@ -400,6 +474,7 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
     {
         spdlog::error("Failed to retrieve object to activate: {:X}:{:X} (form {:X} here), activated by server id {:X}", acMessage.Id.ModId, acMessage.Id.BaseId, cObjectId,
                       acMessage.ActivatorId);
+        NoteActivationReplay(acMessage, AuditKinds::kEventNotShownHere);
         return;
     }
 
@@ -412,6 +487,7 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
     if (!pCell || !pCell->IsAttached())
     {
         spdlog::info("Activation of {:X}, activated by server id {:X}: its cell is not loaded here; not done", pObject->formID, acMessage.ActivatorId);
+        NoteActivationReplay(acMessage, AuditKinds::kEventNotShownHere);
         return;
     }
 
@@ -432,6 +508,7 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
         if (cLocal == cRemoteAfter || cLocal == (cOpen ? TESObjectREFR::kOpening : TESObjectREFR::kClosing))
         {
             spdlog::info("Door {:X}: {} in another game (by {}); already {} here", pObject->formID, cOpen ? "opened" : "closed", cBy, static_cast<int>(cLocal));
+            NoteActivationReplay(acMessage, AuditKinds::kEventDone);
             return;
         }
 
@@ -439,12 +516,14 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
         pObject->SetOpen(cOpen);
         spdlog::info("Door {:X}: {} in another game (by {}, from state {}); set {} here from state {}{}", pObject->formID, cOpen ? "opened" : "closed", cBy,
                      static_cast<int>(cRemoteBefore), cOpen ? "open" : "closed", static_cast<int>(cLocal), cLockedHere && cOpen ? ", and unlocked: it was locked here" : "");
+        NoteActivationReplay(acMessage, AuditKinds::kEventDone);
         return;
     }
 
     if (!pActor)
     {
         spdlog::error("{}: could not find actor server id {:X} (object {:X})", __FUNCTION__, acMessage.ActivatorId, pObject->formID);
+        NoteActivationReplay(acMessage, AuditKinds::kEventNotShownHere);
         return;
     }
 
@@ -461,6 +540,7 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
             // it'll just continue to be unsynced (open remotely, closed locally and vice versa)
             spdlog::info("Door {:X}: {:X} activated it in another game from state {}, here it is in state {}{}; left as it is", pObject->formID, pActor->formID,
                          static_cast<int>(remotePreActivationState), static_cast<int>(localState), cLockedHere ? " and locked" : "");
+            NoteActivationReplay(acMessage, AuditKinds::kEventRefused);
             return;
         }
 
@@ -472,6 +552,7 @@ void ObjectService::OnActivateNotify(const NotifyActivate& acMessage) noexcept
     // unsure if these flags are the best, but these are passed with the papyrus Activate fn
     // might be an idea to have the client send the flags through NotifyActivate
     pObject->Activate(pActor, 0, nullptr, 1, 0);
+    NoteActivationReplay(acMessage, AuditKinds::kEventDone);
 }
 
 void ObjectService::OnScriptDoorEvent(const ScriptDoorEvent& acEvent) noexcept
@@ -500,31 +581,29 @@ void ObjectService::OnScriptDoorEvent(const ScriptDoorEvent& acEvent) noexcept
 
     // Sent as the player's use of the door: the other games set the door from that, and the server keeps its state.
     const auto view = m_world.view<FormIdComponent, LocalComponent>();
-    const auto cPlayer = Utils::FindById<FormIdComponent>(view, 0x14);
-    if (!cPlayer)
+    const auto cPlayerEntity = Utils::FindById<FormIdComponent>(view, 0x14);
+    if (!cPlayerEntity)
         return;
 
-    request.ActivatorId = view.get<LocalComponent>(*cPlayer).Id;
+    request.ActivatorId = view.get<LocalComponent>(*cPlayerEntity).Id;
     request.PreActivationOpenState = acEvent.Open ? DoorState::kClosed : DoorState::kOpen;
     m_transport.Send(request);
+    AuditService::NoteEvent(AuditKinds::kActivation, AuditKinds::PackGameId(request.Id.ModId, request.Id.BaseId), request.ActivatorId, {AuditKinds::kEventDone});
 
     spdlog::info("Door {:X} ({:X}:{:X}) {} by a script here; sent to the players in cell {:X}:{:X}", pDoor->formID, request.Id.ModId, request.Id.BaseId,
                  acEvent.Open ? "opened" : "closed", request.CellId.ModId, request.CellId.BaseId);
 }
 
+/**
+ * Send a lock this game set to the other players, when its cell is loaded here and its state is not the one last known (LockSendRules).
+ * Every lock the game sets is remembered, sent or not, so a later change is judged against the lock as it really is.
+ *
+ * @param acEvent The lock as the game set it, and whether its cell was loaded then.
+ */
 void ObjectService::OnLockChange(const LockChangeEvent& acEvent) noexcept
 {
     if (!m_transport.IsConnected())
         return;
-
-    // A lock set from another game comes back here through the game's own lock change; sent back, two games would pass it to and fro.
-    if (const auto it = m_lockFromOtherGame.find(acEvent.FormId); it != m_lockFromOtherGame.end())
-    {
-        const bool cEcho = it->second.first == acEvent.IsLocked && std::chrono::steady_clock::now() - it->second.second < std::chrono::seconds(2);
-        m_lockFromOtherGame.erase(it);
-        if (cEcho)
-            return;
-    }
 
     LockChangeRequest request;
 
@@ -538,16 +617,19 @@ void ObjectService::OnLockChange(const LockChangeEvent& acEvent) noexcept
     if (!pObject)
         return;
 
-    TESObjectCELL* pCell = pObject->GetParentCellEx();
-    if (!pCell)
-    {
-        spdlog::error("Activated object has no parent cell: {:X}", pObject->formID);
+    if (!FindServerCellId(m_world.GetModSystem(), *pObject, request.CellId))
         return;
-    }
 
-    if (!m_world.GetModSystem().GetServerModId(pCell->formID, request.CellId))
+    // A lock in a cell nobody here has loaded is the game's own routine, and a lock set to the state last known changes nothing.
+    // Remembered either way: a change made while the cell was not loaded is still how the lock is now.
+    const LockSendRules::LockState cNow{acEvent.IsLocked, static_cast<int32_t>(acEvent.LockLevel)};
+    const auto cKnown = m_lockKnown.find(pObject->formID);
+    const std::optional<LockSendRules::LockState> cLastKnown = cKnown != m_lockKnown.end() ? std::optional(cKnown->second) : std::nullopt;
+    m_lockKnown[pObject->formID] = cNow;
+    if (!LockSendRules::ShouldSend(acEvent.CellLoaded, cLastKnown, cNow))
     {
-        spdlog::error("Server cell id for cell not found, cell form id: {:X}", pCell->formID);
+        if (acEvent.CellLoaded)
+            spdlog::debug("Lock: {:X} set here to the state already known; not sent", pObject->formID);
         return;
     }
 
@@ -559,6 +641,11 @@ void ObjectService::OnLockChange(const LockChangeEvent& acEvent) noexcept
                  request.CellId.ModId, request.CellId.BaseId);
 }
 
+/**
+ * Set a lock as another game has it, and remember that state, so a later re-lock here to the same state is not sent.
+ *
+ * @param acMessage The lock as the other game set it.
+ */
 void ObjectService::OnLockChangeNotify(const NotifyLockChange& acMessage) noexcept
 {
     const auto cObjectId = World::Get().GetModSystem().GetGameId(acMessage.Id);
@@ -576,6 +663,9 @@ void ObjectService::OnLockChangeNotify(const NotifyLockChange& acMessage) noexce
     }
 
     auto* pLock = pObject->GetLock();
+
+    // Known from here on: a later re-lock here to the state the other game set changes nothing for it, and is not sent.
+    m_lockKnown[pObject->formID] = LockSendRules::LockState{acMessage.IsLocked, static_cast<int32_t>(acMessage.LockLevel)};
 
     // Already as the other game has it.
     const bool cLockedHere = pLock && pLock->IsLocked();
@@ -598,7 +688,6 @@ void ObjectService::OnLockChangeNotify(const NotifyLockChange& acMessage) noexce
 
     pLock->lockLevel = acMessage.LockLevel;
     pLock->SetLock(acMessage.IsLocked);
-    m_lockFromOtherGame[pObject->formID] = {acMessage.IsLocked, std::chrono::steady_clock::now()};
     pObject->LockChange();
 }
 
@@ -643,9 +732,9 @@ BSTEventResult ObjectService::OnEvent(const TESActivateEvent* acEvent, const Eve
 #if ENVIRONMENT_DEBUG
     auto view = m_world.view<ObjectComponent>();
 
-    const auto itor = Utils::FindById<ObjectComponent>(view, acEvent->object->formID);
+    const auto cObjectEntity = Utils::FindById<ObjectComponent>(view, acEvent->object->formID);
 
-    if (!itor)
+    if (!cObjectEntity)
     {
         AddObjectComponent(acEvent->object);
     }
@@ -687,6 +776,14 @@ bool IsTriggerVolume(const TESObjectREFR* apRef) noexcept
     return apRef && apRef->baseForm && static_cast<uint8_t>(apRef->baseForm->formType) == 24 && apRef->extraData.Contains(ExtraDataType::Primitive);
 }
 
+} // namespace
+
+/**
+ * Tell whether a reference is of a kind the party leader's scripts switch on and off for the whole party.
+ *
+ * @param apRef The reference.
+ * @return True for markers and other statics, activators, containers, doors, trees, plants and furniture; false for a temporary reference, the mod's and DynDOLOD's own, and a trigger box.
+ */
 bool IsSharedSwitchKind(const TESObjectREFR* apRef) noexcept
 {
     if (!apRef || !apRef->baseForm || apRef->IsTemporary() || IsOwnPluginReference(apRef->formID) || IsTriggerVolume(apRef))
@@ -706,6 +803,9 @@ bool IsSharedSwitchKind(const TESObjectREFR* apRef) noexcept
     default: return false;
     }
 }
+
+namespace
+{
 
 // An actor reaches the leader's switches only through ObjectService::SwitchActor.
 // So one arriving here was handed over by a plugin, and the game's own scripts never send one.
@@ -735,8 +835,7 @@ bool IsDeadMasterFileActor(TESObjectREFR* apRef) noexcept
 // A rebuild of the actor would also undo the switch, so the switch waits for all of these.
 bool IsSettledActor(TESObjectREFR* apRef) noexcept
 {
-    UI* pUI = UI::Get();
-    if ((pUI && pUI->GetMenuOpen(BSFixedString("Loading Menu"))) || apRef->IsStillLoading() || (!apRef->GetNiNode() && !apRef->IsDisabled()))
+    if (GameScreens::IsLoading() || apRef->IsStillLoading() || (!apRef->GetNiNode() && !apRef->IsDisabled()))
         return false;
     const ActorExtension* pExtension = Cast<Actor>(apRef)->GetExtension();
     return pExtension && pExtension->Reconciliation == ActorExtension::ReconciliationStage::None;
@@ -758,13 +857,27 @@ bool LogDue(std::chrono::steady_clock::time_point& aNext) noexcept
 }
 } // namespace
 
+/**
+ * A reference was switched on or off in this game: send the leader's switch to the party, and let the leader's game announce an actor a member's script switched on.
+ * Only the leader's game runs the party's quests (a member cannot start a siege), so only its switches are shared.
+ * A member's own switches, including the ones it applies from the leader, stay its own.
+ *
+ * @param acEvent The reference, and whether it is on now.
+ */
 void ObjectService::OnReferenceEnableEvent(const ReferenceEnableEvent& acEvent) noexcept
 {
-    // Only the leader's game runs the party's quests (a member cannot start a siege), so only its switches are shared.
-    // A member's own switches, including the ones it applies from the leader, stay its own.
-    if (!m_transport.IsConnected() || !m_world.GetPartyService().IsLeader())
+    const auto& cParty = m_world.GetPartyService();
+    if (!m_transport.IsConnected() || !cParty.IsInParty())
         return;
-    if (IsSharedSwitchKind(Cast<TESObjectREFR>(TESForm::GetById(acEvent.FormId))))
+
+    auto* pRef = Cast<TESObjectREFR>(TESForm::GetById(acEvent.FormId));
+    if (!cParty.IsLeader())
+    {
+        if (acEvent.Enabled && IsSwitchableActor(pRef))
+            m_world.GetCharacterService().SwitchedOnByOwnScript(acEvent.FormId);
+        return;
+    }
+    if (IsSharedSwitchKind(pRef))
         m_enableChanges.emplace_back(acEvent.FormId, acEvent.Enabled);
 }
 

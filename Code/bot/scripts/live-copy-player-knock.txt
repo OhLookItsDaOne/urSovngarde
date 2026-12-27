@@ -16,12 +16,19 @@ stay
 # The rig's controllers point straight ahead, and a VR player cannot be turned: the bot's character goes there.
 infront 200
 wait 3
+# A loading screen of an earlier test leaves the headset facing another way, and a copy out of its view is not posed.
+log DO look at copy 300 hold 20000
+wait 3
+log -- the copy stands before the push, so its height can be read here
+log REQUIRE copy standing
 log DO logmark
 
 log -- the player pushes this bot's character away
 log DO papyrus ObjectReference PushActorAway 14 copy f:8
 wait 4
 log CHECK logged KnockDown: player copy \w+ was knocked here
+# What the player sees: the copy on its feet again, not only the line the fix writes.
+log CHECK copy standing
 log CHECK game alive
 wait 2
 log done

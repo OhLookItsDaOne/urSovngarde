@@ -23,10 +23,12 @@
 #include <NetImmerse/NiGlm.h>
 #include <Helpers/ReadableMemory.h>
 
+#include <Forms/AlchemyItem.h>
 #include <Forms/TESObjectCELL.h>
 #include <Forms/TESWorldSpace.h>
 #include <PlayerCharacter.h>
 #include <ExtraData/ExtraCount.h>
+#include <Services/SyncedObjects.h>
 
 #include <Games/Overrides.h>
 
@@ -42,7 +44,14 @@ constexpr float kLoadedRadius = 8192.f;
 
 const Vector<FormType> kItemTypes{FormType::Weapon, FormType::Armor, FormType::Ammo, FormType::Book, FormType::Ingredient, FormType::Alchemy,
                                   FormType::Misc, FormType::Key, FormType::SoulGem, FormType::Scroll, FormType::Light};
+} // namespace
 
+/**
+ * Tell whether a reference is an item lying in the world, of a kind a player can pick up.
+ *
+ * @param apRef The reference.
+ * @return True for a weapon, armour, ammunition, book, ingredient, potion, misc item, key, soul gem, scroll or light.
+ */
 bool IsItem(const TESObjectREFR* apRef) noexcept
 {
     if (!apRef || !apRef->baseForm)
@@ -52,6 +61,9 @@ bool IsItem(const TESObjectREFR* apRef) noexcept
             return true;
     return false;
 }
+
+namespace
+{
 
 float DistanceTo(const TESObjectREFR* apRef, const glm::vec3& acPosition) noexcept
 {
@@ -63,6 +75,21 @@ float DistanceTo(const TESObjectREFR* apRef, const glm::vec3& acPosition) noexce
 template <class T> bool IsStillOurs(const TESObjectREFR* apRef, const T& acMotion) noexcept
 {
     return acMotion.BaseFormId == 0 || (apRef->baseForm && apRef->baseForm->formID == acMotion.BaseFormId);
+}
+
+/**
+ * Give an object held still here for another player back to physics, so that it falls.
+ *
+ * @param aRefFormId The object's reference.
+ * @param acMotion What is known of its movement; nothing is done unless it is held.
+ */
+template <class T> void LetGoIfHeld(const uint32_t aRefFormId, const T& acMotion) noexcept
+{
+    if (!acMotion.Held)
+        return;
+    const TESObjectREFR* pRef = Cast<TESObjectREFR>(TESForm::GetById(aRefFormId));
+    if (pRef && !pRef->IsDeleted() && IsStillOurs(pRef, acMotion))
+        pRef->SetMotionType(TESObjectREFR::kMotionDynamic);
 }
 
 //! Movement worth sending: a couple of units or a few degrees of turn; less is physics jitter.
@@ -204,6 +231,13 @@ void DroppedItemService::OnConnected(const ConnectedEvent&) noexcept
 
 void DroppedItemService::OnDisconnected(const DisconnectedEvent&) noexcept
 {
+    // Whatever the other player was holding is let go here.
+    for (const auto& [id, refFormId] : m_refById)
+        if (const auto cMotion = m_motion.find(id); cMotion != m_motion.end())
+            LetGoIfHeld(refFormId, cMotion->second);
+    for (const auto& [formId, motion] : m_objectMotion)
+        LetGoIfHeld(formId, motion);
+
     // Ids belong to one server session's view; a reconnect gets them again with the next cell entry.
     m_refById.clear();
     m_idByRef.clear();
@@ -211,15 +245,6 @@ void DroppedItemService::OnDisconnected(const DisconnectedEvent&) noexcept
     m_announced.clear();
     m_reportedOldDrops = false;
     m_motion.clear();
-
-    // Whatever the other player was holding is let go here.
-    for (const auto& [formId, motion] : m_objectMotion)
-    {
-        if (!motion.Held)
-            continue;
-        if (TESObjectREFR* pRef = Cast<TESObjectREFR>(TESForm::GetById(formId)); pRef && !pRef->IsDeleted())
-            pRef->SetMotionType(TESObjectREFR::kMotionDynamic);
-    }
     m_objectMotion.clear();
     m_objectCandidates.clear();
 }
@@ -375,8 +400,6 @@ void DroppedItemService::OnNotifyDroppedItem(const NotifyDroppedItem& acMessage)
             return;
     }
 
-    const uint32_t cBaseFormId = modSystem.GetGameId(acMessage.Item.BaseId);
-
     // 1. This player's own drop or announcement, coming back with its id (first in, first answered).
     for (auto it = m_pending.begin(); it != m_pending.end(); ++it)
     {
@@ -396,6 +419,11 @@ void DroppedItemService::OnNotifyDroppedItem(const NotifyDroppedItem& acMessage)
         spdlog::info("DroppedItem: {} is our own {:X}", acMessage.Id, cRefFormId);
         return;
     }
+
+    // A potion or poison brewed in another game is made here from its effects; one already here is handed back.
+    const BrewedItem cBrew(acMessage.Item.BrewedPotion);
+    TESBoundObject* pObject = Cast<TESBoundObject>(TESObjectREFR::GetGameItem(acMessage.Item.BaseId, cBrew));
+    const uint32_t cBaseFormId = pObject ? pObject->formID : 0;
 
     // 2. Already lying here: kept by this save from an earlier session, or placed before a reconnect.
     TESObjectREFR* pFound = nullptr;
@@ -428,7 +456,6 @@ void DroppedItemService::OnNotifyDroppedItem(const NotifyDroppedItem& acMessage)
 
     // 3. Missing: give it to the player and drop it straight back out at the item's position.
     // Both run under the inventory override, so neither is sent as a change or as this player's drop.
-    TESBoundObject* pObject = Cast<TESBoundObject>(TESForm::GetById(cBaseFormId));
     if (!pObject)
     {
         spdlog::warn("DroppedItem: {} is {:X}:{:X}, which this game does not have", acMessage.Id, acMessage.Item.BaseId.ModId, acMessage.Item.BaseId.BaseId);
@@ -446,6 +473,7 @@ void DroppedItemService::OnNotifyDroppedItem(const NotifyDroppedItem& acMessage)
         NiPoint3 location(cPosition);
         NiPoint3 rotation(acMessage.Rotation);
         pPlayer->AddObjectToContainer(pObject, pExtra, cCount, nullptr);
+        cBrew.CountAsHeld(cCount);
         ExtraDataList* pStack = StackListOf(pPlayer, pObject, pExtra, entry);
         if (pExtra && pStack != pExtra)
             spdlog::warn("DroppedItem: {} ({:X}): the game did not keep the item's extra data as given; dropped from {}", acMessage.Id, pObject->formID,
@@ -518,7 +546,6 @@ void DroppedItemService::AnnounceOldDrops() noexcept
         return;
     }
 
-    auto& modSystem = m_world.GetModSystem();
     uint32_t found = 0;
     uint32_t sent = 0;
 
@@ -547,7 +574,7 @@ void DroppedItemService::AnnounceOldDrops() noexcept
             m_announced.insert(pRef->formID);
 
             Inventory::Entry item{};
-            if (!modSystem.GetServerModId(pRef->baseForm->formID, item.BaseId))
+            if (!TESObjectREFR::GetServerItemId(*pRef->baseForm, item.BaseId, item.BrewedPotion))
                 continue;
             item.Count = 1;
             if (auto* pCount = static_cast<ExtraCount*>(pRef->extraData.GetByType(ExtraDataType::Count)))

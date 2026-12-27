@@ -1,10 +1,14 @@
 #include "EnchantmentItem.h"
 
-#include <Systems/ModSystem.h>
 #include <Magic/EffectItem.h>
-#include <World.h>
 #include <Games/BGSCreatedObjectManager.h>
 
+/**
+ * Make an enchantment another game's player made, from its effects.
+ *
+ * @param aData The enchantment as sent.
+ * @return The enchantment, or null when it has no effects or a magic effect of it is not in this game.
+ */
 EnchantmentItem* EnchantmentItem::Create(const Inventory::EnchantmentData& aData) noexcept
 {
     TP_THIS_FUNCTION(TAddWeaponEnchantment, EnchantmentItem*, void, GameArray<EffectItem>*);
@@ -12,27 +16,11 @@ EnchantmentItem* EnchantmentItem::Create(const Inventory::EnchantmentData& aData
     TP_THIS_FUNCTION(TAddArmorEnchantment, EnchantmentItem*, void, GameArray<EffectItem>*);
     POINTER_SKYRIMSE(TAddArmorEnchantment, addArmorEnchantment, 36166, 35264);
 
-    ModSystem& modSystem = World::Get().GetModSystem();
-
+    // TODO: TESCondition?
+    // The game names and compares enchantments through their magic effects, so it must not be given a null one.
     GameArray<EffectItem> effects{};
-    effects.Resize(aData.Effects.size());
-    for (int i = 0; i < aData.Effects.size(); i++)
-    {
-        Inventory::EffectItem effect = aData.Effects[i];
-
-        EffectItem effectItem{};
-        effectItem.data.fMagnitude = effect.Magnitude;
-        effectItem.data.iArea = effect.Area;
-        effectItem.data.iDuration = effect.Duration;
-        effectItem.fRawCost = effect.RawCost;
-        effectItem.pEffectSetting = Cast<EffectSetting>(TESForm::GetById(modSystem.GetGameId(effect.EffectId)));
-        if (!effectItem.pEffectSetting)
-            spdlog::error("Effect setting not found: {:X}:{:X}", effect.EffectId.ModId, effect.EffectId.BaseId);
-
-        // TODO: TESCondition?
-
-        effects[i] = effectItem;
-    }
+    if (aData.Effects.empty() || !MagicItem::MakeGameEffects(aData.Effects, effects))
+        return nullptr;
 
     BGSCreatedObjectManager* objManager = BGSCreatedObjectManager::Get();
 

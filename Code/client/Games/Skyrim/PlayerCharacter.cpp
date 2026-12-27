@@ -250,19 +250,6 @@ bool PlayerCharacter::CanEditMapMarkers() noexcept
     return MapMarkersLock() != nullptr;
 }
 
-bool PlayerCharacter::HasMapMarker(uint32_t aHandle) noexcept
-{
-    BSSpinLock* pLock = MapMarkersLock();
-    if (!pLock)
-        return false;
-
-    BSScopedSpinLock _(*pLock);
-    for (const uint32_t cHandle : currentMapMarkers)
-        if (cHandle == aHandle)
-            return true;
-    return false;
-}
-
 bool PlayerCharacter::AddMapMarker(uint32_t aHandle) noexcept
 {
     BSSpinLock* pLock = MapMarkersLock();
@@ -303,7 +290,7 @@ char TP_MAKE_THISCALL(HookPickUpObject, PlayerCharacter, TESObjectREFR* apObject
     auto& modSystem = World::Get().GetModSystem();
 
     Inventory::Entry item{};
-    modSystem.GetServerModId(apObject->baseForm->formID, item.BaseId);
+    TESObjectREFR::GetServerItemId(*apObject->baseForm, item.BaseId, item.BrewedPotion);
     item.Count = aCount;
 
     if (apObject->GetExtraDataList() && !ScopedExtraDataOverride::IsOverriden())

@@ -14,11 +14,14 @@
 #include <ExtraData/ExtraDataList.h>
 
 struct AnimationVariables;
+struct BipedAnim;
 struct TESWorldSpace;
 struct TESBoundObject;
+struct ExtraDataList;
 struct TESActorBase;
 struct TESContainer;
 struct BGSScene;
+class BrewedItem;
 
 enum class ITEM_REMOVE_REASON
 {
@@ -29,6 +32,8 @@ enum class ITEM_REMOVE_REASON
     kStoreInContainer,
     kStoreInTeammate
 };
+
+struct MatchingStack;
 
 struct TESObjectREFR : TESForm
 {
@@ -64,6 +69,25 @@ struct TESObjectREFR : TESForm
 
     static void GetItemFromExtraData(Inventory::Entry& arEntry, ExtraDataList* apExtraDataList) noexcept;
     static ExtraDataList* GetExtraDataFromItem(const Inventory::Entry& arEntry) noexcept;
+
+    /**
+     * Name an item for the other players: its form's id, or, for a potion or poison brewed in this game, its effects with the id FFFFFFFF:0.
+     *
+     * @param acItem The item's base form, or the poison on a weapon.
+     * @param aId Set to the id the other players know it by.
+     * @param aBrew Set to the brew when it was brewed in this game; left empty otherwise.
+     * @return False when the item's plugin is not known to the server.
+     */
+    static bool GetServerItemId(const TESForm& acItem, GameId& aId, Inventory::PotionData& aBrew) noexcept;
+
+    /**
+     * Find an item another player named: the form with its id, or the brew made here from its effects.
+     *
+     * @param acId The id as sent.
+     * @param acBrew The item's brew made here, from the brew sent with the id.
+     * @return The form, or null when this game does not have the item.
+     */
+    static TESForm* GetGameItem(const GameId& acId, const BrewedItem& acBrew) noexcept;
 
     virtual void sub_3B();
     virtual void sub_3C();
@@ -132,7 +156,13 @@ struct TESObjectREFR : TESForm
     virtual void sub_7B();
     virtual void sub_7C();
     virtual void sub_7D();
-    virtual void* sub_7E(bool aUnk);
+    /**
+     * Get what this reference's body shows, slot by slot (CommonLib's GetBiped1).
+     *
+     * @param aFirstPerson True for the player's first-person body.
+     * @return Where the game keeps the pointer; the pointer is null for a reference without a body or 3D.
+     */
+    virtual BipedAnim** GetBiped(bool aFirstPerson);
     virtual void sub_7F();
     virtual void sub_80();
     virtual void sub_81();
@@ -186,14 +216,78 @@ struct TESObjectREFR : TESForm
     void LoadAnimationVariables(const AnimationVariables& aReader) const noexcept;
     uint32_t GetAnimationVariableInt(BSFixedString* apVariableName) noexcept;
 
-    void RemoveAllItems() noexcept;
+    /** A weapon an actor keeps in hand while its inventory is set anew. */
+    struct KeptWeapon
+    {
+        //! The entry of the new inventory that asks for it.
+        const Inventory::Entry* pWanted;
+        TESBoundObject* pItem;
+        //! Its worn list among the actor's items.
+        const ExtraDataList* pList;
+    };
+
+    /**
+     * Empty this inventory, whatever it holds.
+     * Not the game's RemoveAllItems: after each removal it goes back to an item's first list, and loops forever when a removal leaves that list in place.
+     * Here every removal must take its list away or lower the item's count; a list or an item that does neither is left, logged, and the rest still go.
+     * The changes are read again after each removal, as unequipping can merge or free an item's other lists.
+     *
+     * @param acKept The weapons that stay in hand; none by default.
+     */
+    void RemoveAllItems(const Vector<KeptWeapon>& acKept = {}) noexcept;
+
+    /**
+     * Take out of this inventory the items an entry names: its base, its brew and its extra data, as many as it counts.
+     * A stack with extra data goes with the game's own list for it, so an enchanted or tempered item goes and its plain twin stays.
+     * Each removal is checked by counting again, within a budget; the change reaches the server and the other games as any removal does.
+     *
+     * @param acEntry The items to take out; its count is how many.
+     * @return How many were taken out; fewer than the entry counts when this inventory held fewer.
+     */
+    int32_t RemoveMatchingItems(const Inventory::Entry& acEntry) noexcept;
+
+    /**
+     * Remove copies from one stack of an item, counting only the copies that match the entry as taken.
+     * A loose removal the game took from another stack (a worn, tempered or enchanted copy) is put back, so only the entry's own copies ever go.
+     *
+     * @param apItem The item.
+     * @param acStack The stack to remove from.
+     * @param aCount How many copies to remove.
+     * @param acEntry The entry the copies must match.
+     * @param aOutPutBack Set true when copies of another stack had to be put back, so another try may still find the entry's own.
+     * @return How many matching copies went; 0 when none did.
+     */
+    int32_t RemoveFromStack(TESBoundObject* apItem, const MatchingStack& acStack, int32_t aCount, const Inventory::Entry& acEntry, bool& aOutPutBack) noexcept;
+
+    /**
+     * Put back copies of other stacks of an item that a removal took although they did not match the entry.
+     * Stacks that merge with each other are one group, put back once by what the group lost.
+     *
+     * @param acBefore The inventory's stacks of the item before the removal.
+     * @param acEntry The entry the removal was for.
+     * @return True when anything was put back.
+     */
+    bool PutBackOtherStacks(const Inventory& acBefore, const Inventory::Entry& acEntry) noexcept;
+
+    /**
+     * Count how many copies of an entry's items this inventory holds, extra data included: a worn stack never counts for an unworn entry.
+     *
+     * @param acEntry The items looked for; its count is not compared.
+     * @return How many it holds.
+     */
+    int64_t CountMatchingItems(const Inventory::Entry& acEntry) const noexcept;
     //! Gives each item at least the count its extra data lists hold, a list counting 0 or less a count of 1, so that removing them ends.
     void MatchCountsToExtraData() noexcept;
-    //! For an actor: a hand pointing at extra data that is not its item's is emptied.
-    void EmptyHandsOfStrayExtraData(const char* acpWhen) noexcept;
     //! The hands emptied on an actor since the last call, as (item, left hand).
     static Vector<std::pair<TESForm*, bool>> TakeEmptiedHands(uint32_t aFormId) noexcept;
-    Vector<uint32_t> RemoveNonQuestItems(Inventory& aCurrentInventory) noexcept;
+    /**
+     * Remove every item that is no quest item from this inventory.
+     *
+     * @param aCurrentInventory What this inventory holds; the count of each entry removed is made negative.
+     * @param acKept The weapons that stay in hand; none by default.
+     * @return The form ids of the quest items, which stay.
+     */
+    Vector<uint32_t> RemoveNonQuestItems(Inventory& aCurrentInventory, const Vector<KeptWeapon>& acKept = {}) noexcept;
     void Delete() const noexcept;
     void Disable() const noexcept;
     //! The game's own ObjectReference.SetMotionType.
@@ -230,10 +324,25 @@ struct TESObjectREFR : TESForm
 
     bool IsItemInInventory(uint32_t aFormID) const noexcept;
 
-    void SetInventory(const Inventory& acContainer) noexcept;
-    void SetInventoryRetainingQuestItems(Inventory& aCurrentInventory, const Inventory& acSourceInventory) noexcept;
+    /**
+     * Empty this inventory and fill it with another, what is worn in it equipped.
+     *
+     * @param acInventory The inventory to set.
+     * @param aAsOwner Whether the actor is this game's own from now on: its worn items are equipped as the game equips them (AddOrRemoveItem), and a weapon it already holds stays in hand.
+     */
+    void SetInventory(const Inventory& acInventory, bool aAsOwner = false) noexcept;
+
+    /**
+     * Set this inventory as SetInventory does, but leave the quest items it holds.
+     *
+     * @param aCurrentInventory What this inventory holds; the count of each entry removed is made negative.
+     * @param acSourceInventory The inventory to set.
+     * @param aAsOwner Whether the actor is this game's own from now on, as for SetInventory.
+     */
+    void SetInventoryRetainingQuestItems(Inventory& aCurrentInventory, const Inventory& acSourceInventory, bool aAsOwner = false) noexcept;
     //! aPickedUp: the change came from its owner's pick-up of a reference in the world, which reached the copy already when replayed.
-    void AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSettingInventory = false, bool aPickedUp = false) noexcept;
+    //! aAsOwner: the actor is this game's own from now on: a worn item is added unworn and then equipped, a bow or a two-handed weapon in both hands.
+    void AddOrRemoveItem(const Inventory::Entry& arEntry, bool aIsSettingInventory = false, bool aPickedUp = false, bool aAsOwner = false) noexcept;
     void UpdateItemList(TESForm* pUnkForm) noexcept;
 
     BSHandleRefObject handleRefObject;

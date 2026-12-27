@@ -1,7 +1,15 @@
 #include <Structs/Inventory.h>
+#include <DecodeGuard.h>
 #include <TiltedCore/Serialization.hpp>
 
 using TiltedPhoques::Serialization;
+
+namespace
+{
+//! Most effects one brew or enchantment carries in a message; a larger count fails the whole message.
+//! A brew of three ingredients, or an enchantment, has a handful at most; the cap is far above any real one.
+constexpr uint64_t kMaxEffects = 32;
+} // namespace
 
 void Inventory::EffectItem::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
@@ -21,6 +29,72 @@ void Inventory::EffectItem::Deserialize(TiltedPhoques::Buffer::Reader& aReader) 
     EffectId.Deserialize(aReader);
 }
 
+/**
+ * Whether two effects are the same in every value: the same brew made in two games has equal effects.
+ *
+ * @param acRhs The other effect.
+ * @return True when the magic effect, magnitude, area, duration and cost all match.
+ */
+bool Inventory::EffectItem::operator==(const EffectItem& acRhs) const noexcept
+{
+    return Magnitude == acRhs.Magnitude && Area == acRhs.Area && Duration == acRhs.Duration && RawCost == acRhs.RawCost && EffectId == acRhs.EffectId;
+}
+
+/**
+ * Whether two brews are the same: both potions or both poisons, with equal effects in the same order.
+ *
+ * @param acRhs The other brew.
+ * @return True when they match.
+ */
+bool Inventory::PotionData::operator==(const PotionData& acRhs) const noexcept
+{
+    return IsPoison == acRhs.IsPoison && Effects == acRhs.Effects;
+}
+
+/**
+ * Write the brew: its effect count, then, when there are effects, whether it is a poison and the effects.
+ *
+ * @param aWriter Where it is written.
+ */
+void Inventory::PotionData::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
+{
+    // The count first: an item that is no brew, as nearly every item is, costs one byte.
+    Serialization::WriteVarInt(aWriter, Effects.size());
+    if (Effects.empty())
+        return;
+
+    Serialization::WriteBool(aWriter, IsPoison);
+    for (const EffectItem& effect : Effects)
+        effect.Serialize(aWriter);
+}
+
+/**
+ * Read a brew written by Serialize; a count above any real brew fails the whole message (DecodeGuard).
+ *
+ * @param aReader Where it is read from.
+ */
+void Inventory::PotionData::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
+{
+    const uint64_t cCount = Serialization::ReadVarInt(aReader);
+    Effects.clear();
+    IsPoison = false;
+    if (cCount == 0 || !DecodeGuard::Within(cCount, kMaxEffects))
+        return;
+
+    IsPoison = Serialization::ReadBool(aReader);
+    for (uint64_t i = 0; i < cCount; ++i)
+    {
+        EffectItem effect;
+        effect.Deserialize(aReader);
+        Effects.push_back(effect);
+    }
+}
+
+/**
+ * Write the entry, its brewed potion and brewed poison last.
+ *
+ * @param aWriter Where it is written.
+ */
 void Inventory::Entry::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 {
     BaseId.Serialize(aWriter);
@@ -48,9 +122,29 @@ void Inventory::Entry::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const n
     Serialization::WriteBool(aWriter, ExtraWorn);
     Serialization::WriteBool(aWriter, ExtraWornLeft);
     Serialization::WriteBool(aWriter, IsQuestItem);
+
+    BrewedPotion.Serialize(aWriter);
+    BrewedPoison.Serialize(aWriter);
 }
 
+/**
+ * Read an entry written by Serialize.
+ *
+ * @param aReader Where it is read from.
+ */
 void Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
+{
+    DeserializeWithoutBrewed(aReader);
+    BrewedPotion.Deserialize(aReader);
+    BrewedPoison.Deserialize(aReader);
+}
+
+/**
+ * Read an entry written before brewed potions travelled with it, as a server's dropped-items file of version 2 or older holds it.
+ *
+ * @param aReader Where the entry is read from.
+ */
+void Inventory::Entry::DeserializeWithoutBrewed(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
     BaseId.Deserialize(aReader);
     Count = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
@@ -59,8 +153,11 @@ void Inventory::Entry::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexc
 
     ExtraEnchantId.Deserialize(aReader);
     ExtraEnchantCharge = Serialization::ReadVarInt(aReader) & 0xFFFF;
-    uint64_t effectCount = Serialization::ReadVarInt(aReader);
-    for (uint64_t i = 0; i < effectCount; i++)
+    const uint64_t cEffectCount = Serialization::ReadVarInt(aReader);
+    if (!DecodeGuard::Within(cEffectCount, kMaxEffects))
+        return;
+    EnchantData.Effects.clear();
+    for (uint64_t i = 0; i < cEffectCount; i++)
     {
         EffectItem effect;
         effect.Deserialize(aReader);
@@ -91,9 +188,15 @@ bool Inventory::operator!=(const Inventory& acRhs) const noexcept
     return !this->operator==(acRhs);
 }
 
+/**
+ * Whether two entries are the same item in the same number, brew and extra data included.
+ *
+ * @param acRhs The other entry.
+ * @return True when they match.
+ */
 bool Inventory::Entry::operator==(const Inventory::Entry& acRhs) const noexcept
 {
-    return BaseId == acRhs.BaseId && Count == acRhs.Count && IsExtraDataEquals(acRhs);
+    return BaseId == acRhs.BaseId && Count == acRhs.Count && BrewedPotion == acRhs.BrewedPotion && IsExtraDataEquals(acRhs);
 }
 
 bool Inventory::Entry::operator!=(const Inventory::Entry& acRhs) const noexcept
@@ -114,8 +217,10 @@ void Inventory::Serialize(TiltedPhoques::Buffer::Writer& aWriter) const noexcept
 
 void Inventory::Deserialize(TiltedPhoques::Buffer::Reader& aReader) noexcept
 {
-    uint32_t count = Serialization::ReadVarInt(aReader) & 0xFFFFFFFF;
-    for (uint32_t i = 0; i < count; i++)
+    const uint64_t cCount = Serialization::ReadVarInt(aReader);
+    if (!DecodeGuard::Within(cCount, DecodeGuard::kMostListEntries))
+        return;
+    for (uint64_t i = 0; i < cCount; i++)
     {
         Entry entry;
         entry.Deserialize(aReader);

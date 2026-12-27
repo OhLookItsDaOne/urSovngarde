@@ -40,6 +40,53 @@ const char* KindName(const Kind aKind) noexcept
     }
     return "?";
 }
+
+/**
+ * Read the clock the ring's entries are stamped with.
+ *
+ * @return steady_clock ticks now.
+ */
+uint64_t ReadClockTicks() noexcept
+{
+    return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+}
+
+/**
+ * Count how long before a moment a ring entry was written, for the log.
+ *
+ * @param aStamp The entry's steady_clock ticks.
+ * @param aNow The moment, in the same ticks.
+ * @return Milliseconds between them; 0 for a stamp after the moment.
+ */
+uint64_t CountMillisecondsBetween(const uint64_t aStamp, const uint64_t aNow) noexcept
+{
+    // steady_clock ticks are nanoseconds on MSVC; this only has to be readable, not exact.
+    return aNow > aStamp ? (aNow - aStamp) / 1000000ull : 0ull;
+}
+
+/**
+ * Find the newest change to one actor's 3D that the ring still holds, of the kinds asked for.
+ *
+ * @param apActor The actor; null finds none.
+ * @param acIsWanted Tells whether a kind of change is asked for.
+ * @return The change, or null when the ring holds none.
+ */
+template <class TIsWanted> const Entry* FindNewestChange(const Actor* apActor, const TIsWanted& acIsWanted) noexcept
+{
+    const uint32_t cWritten = s_next.load(std::memory_order_relaxed);
+    if (!apActor || cWritten == 0)
+        return nullptr;
+
+    const uint64_t cAddress = reinterpret_cast<uint64_t>(apActor);
+    const uint32_t cHeld = cWritten < kCount ? cWritten : static_cast<uint32_t>(kCount);
+    for (uint32_t i = 1; i <= cHeld; ++i)
+    {
+        const Entry& entry = s_ring[(cWritten - i) % kCount];
+        if (entry.Address == cAddress && entry.FormId == apActor->formID && acIsWanted(entry.What))
+            return &entry;
+    }
+    return nullptr;
+}
 } // namespace
 
 void Note(const Actor* apActor, const Kind aKind) noexcept
@@ -48,7 +95,7 @@ void Note(const Actor* apActor, const Kind aKind) noexcept
         return;
 
     const uint64_t cAddress = reinterpret_cast<uint64_t>(apActor);
-    const uint64_t cStamp = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const uint64_t cStamp = ReadClockTicks();
     if (const uint32_t cWritten = s_next.load(std::memory_order_relaxed); cWritten != 0)
     {
         Entry& newest = s_ring[(cWritten - 1) % kCount];
@@ -75,7 +122,7 @@ void Report(const uint64_t* apRegisters, const size_t aRegisterCount, const uint
         return;
     }
 
-    const uint64_t cNow = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const uint64_t cNow = ReadClockTicks();
     const uint32_t cHeld = cWritten < kCount ? cWritten : static_cast<uint32_t>(kCount);
     spdlog::error(
         "RecentModelChanges: the last changes this client made to an actor's 3D, newest first, checked against the crashing registers and the crashing thread's stack ({} words).",
@@ -103,8 +150,7 @@ void Report(const uint64_t* apRegisters, const size_t aRegisterCount, const uint
         if (i > cNewestShown && !cFound)
             continue;
 
-        // steady_clock ticks are nanoseconds on MSVC; this only has to be readable, not exact.
-        const uint64_t cAgo = cNow > entry.Stamp ? (cNow - entry.Stamp) / 1000000ull : 0ull;
+        const uint64_t cAgo = CountMillisecondsBetween(entry.Stamp, cNow);
         const char* pRegister = inRegister >= 0 && static_cast<size_t>(inRegister) < std::size(kRegisterNames) ? kRegisterNames[inRegister] : "a register";
         spdlog::error(
             "    {:#018x}  form {:X}  {}  {} ms ago{}", entry.Address, entry.FormId, KindName(entry.What), cAgo,
@@ -115,5 +161,34 @@ void Report(const uint64_t* apRegisters, const size_t aRegisterCount, const uint
 
     if (!matched)
         spdlog::error("    none of these actors is in a crashing register or on the crashing thread's stack.");
+}
+
+/**
+ * Describe the newest change this client made to one actor's 3D, for a watch's log line.
+ * Not for the crash block: it allocates its text.
+ *
+ * @param apActor The actor; null gives the "none" text.
+ * @return Such as "equipped 1913 ms ago", or "none noted" when the ring holds none for it.
+ */
+std::string DescribeNewestChange(const Actor* apActor) noexcept
+{
+    const Entry* pNewest = FindNewestChange(apActor, [](const Kind) { return true; });
+    if (!pNewest)
+        return "none noted";
+    return fmt::format("{} {} ms ago", KindName(pNewest->What), CountMillisecondsBetween(pNewest->Stamp, ReadClockTicks()));
+}
+
+/**
+ * Find when this client last moved, rebuilt, switched off or deleted one actor's 3D, as far as the ring still holds.
+ * Code that keeps pointers into an actor's 3D drops them when this moves on.
+ *
+ * @param apActor The actor.
+ * @return That change's moment in steady_clock ticks; 0 when the ring holds none.
+ */
+uint64_t NewestRebuildStamp(const Actor* apActor) noexcept
+{
+    const Entry* pNewest = FindNewestChange(
+        apActor, [](const Kind aKind) { return aKind == Kind::Moved || aKind == Kind::Rebuilt || aKind == Kind::Disable || aKind == Kind::Deleted; });
+    return pNewest ? pNewest->Stamp : 0;
 }
 } // namespace RecentModelChanges

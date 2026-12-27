@@ -208,6 +208,11 @@ struct Actor : TESObjectREFR
     uint16_t GetLevel() const noexcept;
     Factions GetFactions() const noexcept;
     ActorValues GetEssentialActorValues() const noexcept;
+    /**
+     * Check whether this actor is dead, or dies at the start of the next frame from a kill asked for here (IsAboutToDie).
+     *
+     * @return True for both, so code that runs after Kill in the same update finds it dead.
+     */
     [[nodiscard]] bool IsDead() const noexcept;
     [[nodiscard]] bool IsDragon() const noexcept;
     //! Whether a race is a person's, which all share the human skeletons and animation graph.
@@ -235,9 +240,22 @@ struct Actor : TESObjectREFR
     void SetFactions(const Factions& acFactions) noexcept;
     void SetFactionRank(const TESFaction* apFaction, int8_t aRank) noexcept;
     void ForcePosition(const NiPoint3& acPosition) noexcept;
+    /**
+     * Draw or sheathe this actor's weapon with its animation, even on a copy whose actions come from its owner.
+     * A draw asked during a sheathe that was only asked for keeps the weapon drawn, with no animation.
+     *
+     * @param aDraw True to draw, false to sheathe.
+     */
     void SetWeaponDrawnEx(bool aDraw) noexcept;
     void SetPackage(TESPackage* apPackage) noexcept;
-    void SetActorInventory(const Inventory& aInventory) noexcept;
+    /**
+     * Give this actor the items of an inventory, worn ones worn, and its spells in hand; an NPC keeps its quest items as well.
+     * The items are left alone when the actor already has exactly these.
+     *
+     * @param acInventory The items to have.
+     * @param aAsOwner True when the actor is this game's own from now on: its worn items are equipped as the game equips them, a weapon in hand that stays is left there, and the game equips nothing of its own meanwhile.
+     */
+    void SetActorInventory(const Inventory& acInventory, bool aAsOwner = false) noexcept;
     void SetMagicEquipment(const MagicEquipment& acEquipment) noexcept;
     void SetEssentialEx(bool aSet) noexcept;
     void SetNoBleedoutRecovery(bool aSet) noexcept;
@@ -251,9 +269,32 @@ struct Actor : TESObjectREFR
     bool InitiateMountPackage(Actor* apMount) noexcept;
     void GenerateMagicCasters() noexcept;
     void DispelAllSpells(bool aNow = false) noexcept;
-    //! Kills it; a copy dies even when protected or essential, since its owner's game decided.
-    //! A protected NPC this game owns dies only with this game's player as the killer.
+    /**
+     * Have this actor die; never a player.
+     * On VR it dies at the start of the next frame, on the main thread (FrameStartKills); IsDead already says so.
+     *
+     * @param apKiller Its killer, or null; a protected NPC this game owns dies only with this game's player as the killer.
+     */
     void Kill(Actor* apKiller = nullptr) noexcept;
+    /**
+     * Kill this actor here and now; on VR only for the main thread (Kill).
+     *
+     * @param apKiller Its killer, or null.
+     * @param aOnOwnersWord Whether it dies as a copy: even when protected or essential, since its owner's game decided.
+     */
+    void KillNow(Actor* apKiller, bool aOnOwnersWord) noexcept;
+    /**
+     * Check whether a kill asked for here (Kill) is still to be carried out, at the start of the next frame.
+     *
+     * @return True until the game has killed it, or the kill is called off.
+     */
+    bool IsAboutToDie() const noexcept;
+    /**
+     * Check whether Kill is killing this copy now, on this thread, as its owner's game said it died.
+     *
+     * @return True inside that call; always false on flat, which does not mark it.
+     */
+    [[nodiscard]] bool IsDyingOnOwnersWord() const noexcept;
     /**
      * Bring a dead actor back to life where it lies, with its inventory and its 3D kept.
      * The game's own Resurrect is called with its 3D attached, on flat and VR alike.

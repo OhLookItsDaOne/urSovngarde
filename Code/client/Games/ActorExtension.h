@@ -45,11 +45,21 @@ struct ActorExtension
     //! Its owner's game, this one or another, revived it since its last death, as this game last heard.
     //! An announcement from here carries it (CharacterService::BuildActorData).
     bool RevivedSinceDeath = false;
+    //! Its owner's game has said it is dead, as this game last heard: RemoteComponent::DeadAtOwner, kept here for code off the main thread (DeadAtOwner::Set).
+    //! A copy can be dead here while its owner has it alive; this says which.
+    bool DeadAtOwner = false;
     //! An NPC copy made from a spawn whose 3D step has not run yet (CharacterService::RunRemoteUpdates); a death in between is logged (SpawnDeathDiag).
     bool AwaitingFirst3D = false;
     //! A copy of another player's summon, marked here as commanded by this game's player so it turns on no one.
     //! That mark is ours, not a spell's, so it does not mean a spell is raising the body (Actor::IsBeingRaised).
     bool CommandedAsSummonCopy = false;
+    //! Our own code switched it off (TESObjectREFR::Disable) and has not switched it on since (TESObjectREFR::EnableImpl).
+    //! One that is off without this was switched off by the game itself, such as by a script on its base.
+    bool OffByOurCode = false;
+    //! How many kills in a row it lived through, as an essential NPC does (Actor::KillNow).
+    uint32_t RefusedKills = 0;
+    //! A kill asked for here is still to be carried out, at the start of the next frame (Actor::IsAboutToDie).
+    bool KillQueued = false;
 
     // TODO: atomic? bool instead? maybe simplify to `IsReenabling()` ?
     // Protects discovery while rebuilding a leveled NPC.

@@ -16,7 +16,11 @@ import re
 import sys
 from collections import Counter
 
-DEFAULT_LOG = r'E:\FUS\tools\Skyrim Together VR\logs\tp_client.log'
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pcfolders import client_dir, fus_root  # noqa: E402
+
+# The client log of this PC's FUS install.
+DEFAULT_LOG = os.path.join(client_dir(fus_root()), 'logs', 'tp_client.log')
 
 # What each shipped fix writes when it fires, and what its absence means. The wording matters: "did not fire" is
 # not the same as "is broken", and several of these only fire when the player does the thing.
@@ -37,8 +41,8 @@ CHECKS = [
      'the equip loop that starved the stream was stopped on some actor'),
     ('Animation backlog trimmed',  r'Animation replay backlog over',
      'a queue grew past 96 actions and stale ones were dropped'),
-    ('Essential NPC left alone',   r'refuses to die',
-     'an NPC that cannot be killed stopped being hammered with Kill()'),
+    ('Essential NPC left alone',   r'(?:set dead by its owner|of this game killed) \(now dead: false\)',
+     'an NPC that cannot be killed lived through a kill; after three it is left alone'),
     ('Levelled NPC reconciled',    r'Applied leveled NPC pick',
      'a levelled NPC was rebuilt to match the owner'),
     ('Crime alarm ran',            r'Crime alarm ran',

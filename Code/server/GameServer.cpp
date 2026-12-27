@@ -79,6 +79,7 @@ Console::Setting uTimeScale{"Gameplay:uTimeScale", "How many seconds pass ingame
 Console::Setting bSyncPlayerCalendar{"Gameplay:bSyncPlayerCalendar", "Syncs up all player calendars to be the same day, month, and year. This uses the date of the player with the furthest ahead date at connection.", false};
 Console::Setting bAutoPartyJoin{"Gameplay:bAutoPartyJoin", "Join parties automatically, as long as there is only one party in the server", true};
 Console::Setting bUnpausedMenus{"Gameplay:bUnpausedMenus", "VR: the skills and map menus do not pause the game while connected. Inventory, magic and the other menus never do", false};
+Console::Setting bEnableSyncAudit{"Gameplay:bEnableSyncAudit", "Compares what each player's game shows and writes the differences to the server's log, to find sync bugs. Costs every game and the server some work", false};
 // ModPolicy Stuff
 Console::Setting bEnableModCheck{"ModPolicy:bEnableModCheck", "Bypass the checking of mods on the server", false, Console::SettingsFlags::kLocked};
 Console::Setting bAllowSKSE{"ModPolicy:bAllowSKSE", "Allow clients with SKSE active to join", true, Console::SettingsFlags::kLocked};
@@ -99,6 +100,15 @@ Console::Command<> TogglePvp(
     {
         bEnablePvp = !bEnablePvp;
         spdlog::get("ConOut")->info("PvP has been {}.", bEnablePvp == true ? "enabled" : "disabled");
+        GameServer::Get()->UpdateSettings();
+    });
+
+Console::Command<> ToggleSyncAudit(
+    "ToggleSyncAudit", "Toggle the comparison of the players' games, written to the log, on/off",
+    [](Console::ArgStack&)
+    {
+        bEnableSyncAudit = !bEnableSyncAudit;
+        spdlog::get("ConOut")->info("The sync audit has been {}.", bEnableSyncAudit == true ? "enabled" : "disabled");
         GameServer::Get()->UpdateSettings();
     });
 
@@ -181,6 +191,7 @@ ServerSettings GetSettings()
     settings.AutoPartyJoin = bAutoPartyJoin;
     settings.SleepEnabled = CalendarService::IsSleepAvailable();
     settings.UnpausedMenus = bUnpausedMenus;
+    settings.SyncAuditEnabled = bEnableSyncAudit;
     return settings;
 }
 
@@ -884,6 +895,13 @@ bool GameServer::ValidateAuthParams(ConnectionId_t aConnectionId, const UniquePt
 
 void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId, const UniquePtr<AuthenticationRequest>& acRequest)
 {
+    // The game sends its login once; a connection has one player, and a second one cannot be made for it.
+    if (m_pWorld->GetPlayerManager().GetByConnectionId(aConnectionId))
+    {
+        spdlog::warn("Connection {:x} is logged in already; its second login is ignored", aConnectionId);
+        return;
+    }
+
     const auto info = GetConnectionInfo(aConnectionId);
 
     char remoteAddress[48]{};
@@ -1046,16 +1064,18 @@ void GameServer::HandleAuthenticationRequest(const ConnectionId_t aConnectionId,
         pPlayer->SetMods(playerMods);
         pPlayer->SetModIds(playerModsIds);
         pPlayer->SetLevel(acRequest->Level);
-        pPlayer->SetHiddenFromPublicPage(acRequest->HideFromPublicPage);
+        // A watcher (the session recorder) is nobody players would look for on the public page.
+        pPlayer->SetHiddenFromPublicPage(acRequest->HideFromPublicPage || acRequest->IsWatcher);
         pPlayer->SetFlat(acRequest->IsFlat);
+        pPlayer->SetWatcher(acRequest->IsWatcher);
 
         // this event is shit, needs to be fixed, i know
         auto [canceled, reason] = m_pWorld->GetScriptService().HandlePlayerJoin(aConnectionId);
         if (canceled)
         {
             spdlog::info("New player {:x} has a been rejected because \"{}\".", aConnectionId, reason.c_str());
+            // The kick ends the connection, which removes the player too.
             Kick(aConnectionId);
-            m_pWorld->GetPlayerManager().Remove(pPlayer);
             return;
         }
 

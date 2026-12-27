@@ -91,6 +91,10 @@ static constexpr VRAddressOverrideEntry kVRAddressOverrides[] = {
     { 36035u, 0x05a0b00u }, // SE 35145 BGSSaveFormBuffer ctor
     { 36047u, 0x05a0ff0u }, // SE 35157 BGSSaveFormBuffer::WriteId
     { 36048u, 0x05a1070u }, // SE 35158 BGSSaveFormBuffer::WriteFormId
+    { 36167u, 0x05a68f0u }, // SE 35265 BGSCreatedObjectManager::AddPotion
+    { 36168u, 0x05a69a0u }, // SE 35266 BGSCreatedObjectManager::AddPoison
+    { 36170u, 0x05a6b40u }, // SE 35268 BGSCreatedObjectManager::IncrementRef
+    { 36171u, 0x05a6da0u }, // SE 35269 BGSCreatedObjectManager::DecrementRef
     { 36291u, 0x05ad8f0u }, // SE 35402 Calendar::Update
     { 36372u, 0x05e2010u }, // SE 36372 Character animation graph update (VRBodySync)
     { 36427u, 0x05e5dc0u }, // SE 36427 (SE 0x5dd770) Actor::StealAlarm, the crime alarm
@@ -102,10 +106,10 @@ static constexpr VRAddressOverrideEntry kVRAddressOverrides[] = {
     { 36741u, 0x0604f30u }, // SE 36741 Actor::GetDetectionState
     { 37147u, 0x05d5120u }, // SE 36174 animation helper
     { 37175u, 0x05d63a0u }, // SE 36196 Character dtor
-    // Upstream skips SE 37356 (0x619ab0, the actor's AI) for remote actors.
-    // It must not map to SE 36365 (0x5e0e20, the whole per-frame update), or remote actors slide with frozen bones.
-    // 0x6226a0 is the VR address the public database gives for 37356, and it sits 0x40 after 37354 as in SE.
-    { 37356u, 0x06226a0u }, // SE 37356 Actor::Process (AI)
+    // Upstream skips the actor's AI for remote actors through id 37356, an AE id: SE 36365, on VR the locomotion step 0x5e0e20, not the AI.
+    // On VR the hook goes on the actor's AI update instead (SE 36356, VR 0x5dee70): its packages, what it notices and the fights it starts.
+    // The game's own "AI off" (Actor::EnableAI) is checked at its top; the animation, the movement and the character controller run elsewhere.
+    { 37356u, 0x05dee70u }, // VR actor's AI update (SE 36356), under upstream's id
     { 37511u, 0x05ee4f0u }, // SE 36511 TESObjectREFR::PayGoldToContainer
     { 37521u, 0x05eeca0u }, // SE 36521 Actor::PickUpObject
     { 37542u, 0x05f0e20u }, // SE 36541 Actor speak sound
@@ -143,6 +147,7 @@ static constexpr VRAddressOverrideEntry kVRAddressOverrides[] = {
     { 40536u, 0x06c7630u }, // SE 39459 PlayerCharacter::RemoveWaypoint
     { 42345u, 0x072c0a0u }, // SE 41266 PlayerControls::SetEnabled
     { 42704u, 0x0743170u }, // SE 41626 Actor::UpdateDetectionState
+    { 43012u, 0x077cf50u }, // SE 43012 Projectile::AddImpact
     { 47196u, 0x07e1ac0u }, // SE 45923 combat target validity check
     { 47303u, 0x07e7e90u }, // SE 46039 Actor::HasEquippedRangedWeapon
     { 47307u, 0x07e8020u }, // SE 46043 Actor world location check
@@ -3067,7 +3072,11 @@ static constexpr VRAddressOverrideEntry kVRAddressOverrides[] = {
     { 39181u, 0x069c710u }, // Actor::DoReset3D
     { 39413u, 0x06c30b0u }, // PlayerCharacter::AddSkillExperience
     { 42928u, 0x0776440u }, // Projectile::Launch
+    { 50086u, 0x08807c0u }, // ItemList::GetSelectedItem (SE 0x856400)
     { 50164u, 0x08864d0u }, // Console::SetSelectedRef
+    { 50203u, 0x0889120u }, // ContainerMenu's ItemTransfer callback (SE 0x85e150)
+    { 50214u, 0x088a730u }, // ContainerMenu item card and bottom bar update (SE 0x85f530)
+    { 50215u, 0x088a7f0u }, // ContainerMenu item list update (SE 0x85f5f0)
     { 51638u, 0x08ec3e0u }, // StatsMenu::ProcessMessage
     { 51909u, 0x0903080u }, // FadeOutGame
     { 51911u, 0x0903370u }, // SendUIMessage::SendInventoryUpdateMessage

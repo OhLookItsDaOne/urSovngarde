@@ -91,7 +91,7 @@ stronger evidence; the AE path was left untouched.
     So a `Hook X not installed` line on VR is always a real miss, and the rig's start-up health counts it.
 
     Without the check, any one of them crashes the game at start.
-  - `HookMainLoop` on VR swaps the main loop's call at `+0x5B6E8F` and never detours `Main::Update` (`+0x5BAB10`).
+  - `HookMainUpdate` on VR swaps the main loop's call at `+0x5B6E8F` and never detours `Main::Update` (`+0x5BAB10`).
     CBPC (`cbp.dll`) detours that function when the main menu opens: it follows `FF 25`, `E9` and `EB` jumps at the start, then copies the first bytes unrelocated.
     A hook of ours on the function hands CBPC our own code to copy, and any relative call in those bytes then runs from the heap: an execute fault at a random address, with `hdtsmp64.dll+0x4395e` next on the stack.
     The same applies to any function CBPC detours; `slot at rsp - rip` equal to a call's displacement in our hook is the sign.
@@ -130,6 +130,7 @@ entries below are under `#ifdef SKYRIMVR` with `static_assert`s.
 | Projectile metadata (spell, weapon, ammo, cell) | **Sent** | Each id is sent only when it maps back to its pointer (`ValidFormId`), so a wrong `Projectile::LaunchData` layout would cost an unsynced projectile, not a crash. A remote shooter's projectile is launched and then deleted, because VR's `LaunchSpell` doesn't null-check. A spell or projectile a mod makes at run time (NPC Spell Variance on MGO) has an id only its own game knows, so other games cannot show it (`Remote projectile from X not launched`). |
 | First-person checks and camera switching | Always third person, no switching | VR has no first-person graph (same as CommonLibVR). |
 | `Actor::Kill`, `Respawn` | Called by address | Chosen before the vtable was fully checked; works. |
+| Lock sync | **Only player-visible changes**: a lock is sent only when its cell is loaded in this game and its state changes (`LockSendRules`) | The game sets locks by its own routine in cells nobody has loaded (house doors with the hour) and re-locks some doors without changing them; each was sent, hundreds at a join. A quest script changing a lock in a cell only the other player has loaded is therefore not sent: the lock changes there only if that game's own copy of the quest sets it. |
 | Mount sync | **Partial**, parked 2026-10-12 | `InitiateMountPackage` (SE 36881, VR 0x60e300) checked in the VR code: the rider takes ownership of the horse, and the other client gives the rider's copy the mount package, which it accepts, but the copy never gets on: copies run no AI of their own (VR_TODO.md, "Mounts"). |
 
 ## 5. VR-specific sync added in this port
@@ -170,6 +171,8 @@ entries below are under `#ifdef SKYRIMVR` with `static_assert`s.
   with its own ragdoll; once dead it is moved to the owner's corpse position when more than 64 units away.
 - **Remote AI suppression** (`Actor::Process` hook) skips every remote actor except corpses. Letting remote
   players run their update was tried against the interior head glitch and made both players flicker constantly.
+  On VR the hook sits on the actor's AI update (packages, what it notices, the fights it starts); its movement,
+  animation and character controller still run, driven by what the owner sends.
 - **Addresses from TiltedEvolutionVR:** about 60 VR addresses (remote NPC AI suppression, item sync, dialogue,
   subtitles, waypoints, beast form, time skip and more) come from that fork's table, cross-checked against
   SE/AE function sizes and this repo's git history. Its Papyrus VM vtable layout (two extra VR virtuals) is
@@ -187,6 +190,9 @@ entries below are under `#ifdef SKYRIMVR` with `static_assert`s.
 
 ## 6. Open bugs
 
+- **Trading: items taken out wait in memory only** (`TradeEscrow`, client). Between taking its offer out and settling, a game holds the items in memory, not in a save.
+  A game that crashes or quits in that window loses them: the server keeps the decided trade, but no resume ever comes. Loading a save from before the exchange in that window doubles them,
+  since the save still holds them and the other player receives them too. The window is short, normally well under a second; longer when the other game sits on a loading screen.
 - **A game that goes on from an older save misses the quest stages the party passed meanwhile** (`QuestService`, client and server). Stages are relayed as they happen, and the server keeps them only
   to drop duplicates, so nothing replays them to a game that is behind, and a skipped stage's script never runs there. Seen on 2026-11-22: player 2's Helgen intro had skipped MQ101's stage 255,
   the only one that switches waiting back on (the game's `SetInChargen`, kept in the save), so every wait and bed was refused with "You cannot wait in this location." `IntroWaitRepair` repairs

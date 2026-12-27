@@ -1,10 +1,12 @@
 #include <Services/InventoryService.h>
+#include <Services/WeaponDrawRules.h>
 #include <Helpers/Throttle.h>
 #include <Services/Generic/NpcEquipmentCheck.h>
 #include <Services/Generic/PlayerCopyWeapon.h>
 #include <Copies/EpochMiss.h>
 #include <Helpers/PerfScope.h>
 #include <Copies/RecentModelChanges.h>
+#include <ModCompat/BodyCoverItem.h>
 
 #include <Messages/RequestObjectInventoryChanges.h>
 #include <Messages/NotifyObjectInventoryChanges.h>
@@ -25,7 +27,6 @@
 #include <PlayerCharacter.h>
 #include <Forms/TESObjectCELL.h>
 #include <Actor.h>
-#include <Components/BGSEquipType.h>
 #include <Structs/ObjectData.h>
 #include <Forms/TESWorldSpace.h>
 #include <Games/TES.h>
@@ -76,16 +77,16 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
 
     auto view = m_world.view<FormIdComponent>();
 
-    const auto iter = Utils::FindById<FormIdComponent>(view, acEvent.FormId);
+    const auto cHolderEntity = Utils::FindById<FormIdComponent>(view, acEvent.FormId);
 
-    if (!iter)
+    if (!cHolderEntity)
         return;
 
     uint32_t serverId = 0;
     if (acEvent.OwnershipEpoch != 0)
     {
-        const auto* pLocalComponent = m_world.try_get<LocalComponent>(*iter);
-        const auto* pRemoteComponent = m_world.try_get<RemoteComponent>(*iter);
+        const auto* pLocalComponent = m_world.try_get<LocalComponent>(*cHolderEntity);
+        const auto* pRemoteComponent = m_world.try_get<RemoteComponent>(*cHolderEntity);
         const bool ownershipMatches = (pLocalComponent && pLocalComponent->Id == acEvent.ServerId && pLocalComponent->OwnershipEpoch == acEvent.OwnershipEpoch)
             || (pRemoteComponent && pRemoteComponent->Id == acEvent.ServerId && pRemoteComponent->OwnershipEpoch == acEvent.OwnershipEpoch);
 
@@ -102,7 +103,7 @@ void InventoryService::OnInventoryChangeEvent(const InventoryChangeEvent& acEven
         if (Cast<Actor>(TESForm::GetById(acEvent.FormId)))
             return;
 
-        const std::optional<uint32_t> serverIdRes = Utils::GetServerId(*iter);
+        const std::optional<uint32_t> serverIdRes = Utils::GetServerId(*cHolderEntity);
         if (!serverIdRes)
         {
             spdlog::warn(
@@ -132,12 +133,12 @@ void InventoryService::OnEquipmentChangeEvent(const EquipmentChangeEvent& acEven
 
     auto view = m_world.view<FormIdComponent>();
 
-    const auto iter = Utils::FindById<FormIdComponent>(view, acEvent.ActorId);
+    const auto cActorEntity = Utils::FindById<FormIdComponent>(view, acEvent.ActorId);
 
-    if (!iter)
+    if (!cActorEntity)
         return;
 
-    const auto* pLocalComponent = m_world.try_get<LocalComponent>(*iter);
+    const auto* pLocalComponent = m_world.try_get<LocalComponent>(*cActorEntity);
     if (acEvent.OwnershipEpoch == 0 || !pLocalComponent || pLocalComponent->Id != acEvent.ServerId || pLocalComponent->OwnershipEpoch != acEvent.OwnershipEpoch)
     {
         spdlog::debug("Discarded an equipment change for actor {:X} because ownership changed after it was queued (epoch {})", acEvent.ServerId, acEvent.OwnershipEpoch);
@@ -228,9 +229,9 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
         // A character here under another epoch is a missed update, not an unknown character: report it.
         if (!pActor)
         {
-            const auto byIdIt = Utils::FindById<RemoteComponent>(remoteView, acMessage.ServerId);
-            if (byIdIt)
-                ReportEpochMiss("an equipment change", acMessage.ServerId, acMessage.OwnershipEpoch, remoteView.get<RemoteComponent>(*byIdIt).OwnershipEpoch);
+            const auto cActorEntity = Utils::FindById<RemoteComponent>(remoteView, acMessage.ServerId);
+            if (cActorEntity)
+                ReportEpochMiss("an equipment change", acMessage.ServerId, acMessage.OwnershipEpoch, remoteView.get<RemoteComponent>(*cActorEntity).OwnershipEpoch);
         }
 
         if (!pActor)
@@ -239,6 +240,9 @@ void InventoryService::OnNotifyInventoryChanges(const NotifyInventoryChanges& ac
             return;
         }
         if (IsMyFollower(pActor, acMessage.ServerId, "an inventory change"))
+            return;
+        // This game's own mod gives a copy its cover item and takes it away, so the owner's change of it would only undo that.
+        if (pActor->GetExtension()->IsRemote() && BodyCoverItem::Is(TESForm::GetById(World::Get().GetModSystem().GetGameId(acMessage.Item.BaseId))))
             return;
 
         ScopedInventoryOverride _;
@@ -311,9 +315,6 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
         return;
     }
 
-    // The equip makes other plugins read the copy's hands.
-    pActor->EmptyHandsOfStrayExtraData("its item does not hold, before an equip from its owner");
-
     uint32_t equipSlotId = modSystem.GetGameId(acMessage.EquipSlotId);
     TESForm* pEquipSlot = TESForm::GetById(equipSlotId);
 
@@ -366,6 +367,8 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
         Inventory wornArmor{};
         if (pItem->formType == FormType::Armor)
         {
+            if (!NpcEquipmentCheck::GiveIfMissing(pActor, pItem))
+                spdlog::warn("Equipment sync: remote actor {:X} could not be given {:X}, which its owner put on", pActor->formID, pItem->formID);
             wornArmor = pActor->GetWornArmor();
             for (const auto& armor : wornArmor.Entries)
             {
@@ -396,6 +399,10 @@ void InventoryService::OnNotifyEquipmentChanges(const NotifyEquipmentChanges& ac
     }
 }
 
+/**
+ * Twice a second: tell the server of each character of this game whose weapon came out or was put away.
+ * Told too is a draw or a sheathe that came to nothing, as in a stagger: the server took the action at its word (WeaponDrawRules::HasDrawFailed).
+ */
 void InventoryService::RunWeaponStateUpdates() noexcept
 {
     if (!m_transport.IsConnected())
@@ -404,6 +411,12 @@ void InventoryService::RunWeaponStateUpdates() noexcept
     static Throttle s_sendThrottle(500ms);
     if (!s_sendThrottle.TakeTurn())
         return;
+
+    // A paused game holds a draw or a sheathe where it is: its time starts again once the game runs.
+    static std::chrono::steady_clock::time_point s_lastPaused{};
+    const auto cNow = std::chrono::steady_clock::now();
+    if (UI::IsGamePaused())
+        s_lastPaused = cNow;
 
     auto view = m_world.view<FormIdComponent, LocalComponent>();
 
@@ -417,9 +430,16 @@ void InventoryService::RunWeaponStateUpdates() noexcept
         auto& localComponent = view.get<LocalComponent>(entity);
 
         bool isWeaponDrawn = pActor->actorState.IsWeaponDrawn();
-        if (isWeaponDrawn != localComponent.IsWeaponDrawn)
+        const auto cSinceAction = std::chrono::duration_cast<std::chrono::milliseconds>(cNow - std::max(localComponent.LastDrawActionAt, s_lastPaused)).count();
+        const bool cFailed = WeaponDrawRules::HasDrawFailed(static_cast<uint32_t>(pActor->actorState.GetWeaponState()), localComponent.DrawnByLastAction,
+                                                            static_cast<uint64_t>(cSinceAction));
+        if (cFailed)
+            spdlog::info("Weapon of {:X}: its last {} came to nothing; the server is told its weapon is {}", formIdComponent.Id, isWeaponDrawn ? "sheathe" : "draw",
+                         isWeaponDrawn ? "out" : "away");
+        if (isWeaponDrawn != localComponent.IsWeaponDrawn || cFailed)
         {
             localComponent.IsWeaponDrawn = isWeaponDrawn;
+            localComponent.DrawnByLastAction.reset();
 
             DrawWeaponRequest request;
             request.Id = localComponent.Id;
@@ -511,12 +531,12 @@ void InventoryService::RunEquipmentSnapshotUpdates() noexcept
         return;
 
     auto view = m_world.view<FormIdComponent, LocalComponent>();
-    const auto it = Utils::FindById<FormIdComponent>(view, 0x14);
-    if (!it)
+    const auto cPlayerEntity = Utils::FindById<FormIdComponent>(view, 0x14);
+    if (!cPlayerEntity)
         return;
 
-    const uint32_t serverId = view.get<LocalComponent>(*it).Id;
-    const uint32_t ownershipEpoch = view.get<LocalComponent>(*it).OwnershipEpoch;
+    const uint32_t serverId = view.get<LocalComponent>(*cPlayerEntity).Id;
+    const uint32_t ownershipEpoch = view.get<LocalComponent>(*cPlayerEntity).OwnershipEpoch;
 
     Inventory equipment;
     {
@@ -571,11 +591,15 @@ void NoteHandItem(Actor* apActor, TESForm* apItem, bool aLeft, bool aEquipped) n
 }
 } // namespace
 
+/**
+ * Makes a remote actor's hand items (weapons, torches, spells) match an equipment snapshot.
+ *
+ * @param apActor The remote actor.
+ * @param acEquipment The equipment its owner has it wearing.
+ * @param aArrival True for a copy just made, whose hands are empty.
+ */
 void InventoryService::ApplyHandEquipment(Actor* apActor, const Inventory& acEquipment, bool aArrival) noexcept
 {
-    // The equips below make other plugins read the actor's hands.
-    apActor->EmptyHandsOfStrayExtraData("its item does not hold, before its owner's hand items");
-
     constexpr uint8_t cLightFormType = 31;
 
     auto& modSystem = World::Get().GetModSystem();
@@ -609,7 +633,7 @@ void InventoryService::ApplyHandEquipment(Actor* apActor, const Inventory& acEqu
     Vector<HandItem>& heldItems = s_handsApplied[apActor->formID];
     if (aArrival)
         heldItems.clear(); // a fresh copy: SetInventory set the worn flags, the hands are empty
-    // A hand the hand check emptied no longer holds what we put there: it is put there again below while its owner still holds it.
+    // A hand the removal watch emptied no longer holds what we put there: it is put there again below while its owner still holds it.
     for (const auto& [pForm, cLeft] : TESObjectREFR::TakeEmptiedHands(apActor->formID))
         NoteHandItem(apActor, pForm, cLeft, false);
     const Vector<HandItem> flaggedItems = collectHandItems(apActor->GetEquipment());
@@ -642,24 +666,9 @@ void InventoryService::ApplyHandEquipment(Actor* apActor, const Inventory& acEqu
             NoteHandItem(apActor, item.pForm, item.Left, true);
             continue;
         }
-        auto* pObject = Cast<TESBoundObject>(item.pForm);
-        if (!pObject)
+        if (!NpcEquipmentCheck::GiveIfMissing(apActor, item.pForm))
             continue;
-        // The remote copy may not have the item yet (picked up after it was spawned).
-        if (apActor->GetItemCountInInventory(item.pForm) <= 0)
-        {
-            ScopedInventoryOverride _;
-            apActor->AddObjectToContainer(pObject, nullptr, 1, nullptr);
-        }
-        // A bow or a two-handed weapon takes its own both-hands slot; anything else the hand it is held in.
-        // Leaving the slot to the game would put a second one-handed weapon in whichever hand is free.
-        TESForm* pSlot = item.Left ? defaultObjects.leftEquipSlot : defaultObjects.rightEquipSlot;
-        if (const auto* pEquipType = item.Left ? nullptr : Cast<BGSEquipType>(item.pForm))
-        {
-            auto* pOwnSlot = reinterpret_cast<TESForm*>(pEquipType->unk4); // BGSEquipType::equipSlot
-            if (pOwnSlot && pOwnSlot != defaultObjects.eitherEquipSlot && pOwnSlot != defaultObjects.leftEquipSlot && pOwnSlot != defaultObjects.rightEquipSlot)
-                pSlot = pOwnSlot;
-        }
+        TESForm* pSlot = EquipManager::HandSlot(item.pForm, item.Left);
         spdlog::info("Equipment sync: remote actor {:X} equips {:X} ({} hand{})", apActor->formID, item.pForm->formID, item.Left ? "left" : "right",
                      pSlot != defaultObjects.leftEquipSlot && pSlot != defaultObjects.rightEquipSlot ? ", both hands" : "");
         pEquipManager->Equip(apActor, item.pForm, nullptr, 1, pSlot, false, true, false, false);

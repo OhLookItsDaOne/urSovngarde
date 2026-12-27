@@ -70,7 +70,10 @@ private:
      * Also notes every loading screen, which tells a save loaded while down from a bleedout that ended by itself.
      */
     void RunSafePointUpdates() noexcept;
-    //! Here, unless the player is in combat or down; sent to the server.
+    /**
+     * @brief Records where the player stands as the safe point to respawn at, and sends it to the server.
+     * Records nothing while offline, in combat, down or getting up, or in the main menu's room.
+     */
     void RecordSafePoint() noexcept;
     //! Fades out and respawns the player once the screen is black, at that point when known.
     void StartRespawn(const SafePoint& acWhere) noexcept;
@@ -167,8 +170,11 @@ private:
     // How the player went down, told once the game has told of the blow (RunRespawnUpdates); the death line is made from it later.
     // Told only then, blows on the downed player could push that one out of DeathCause's few slots, and its attacker could be gone.
     std::optional<DeathSentence::Cause> m_downingCause;
-    int32_t m_serverDifficulty = 6;
-    int32_t m_previousDifficulty = 6;
+    //! No difficulty known: past the game's last one, so PlayerCharacter::SetDifficulty leaves the game's as it is.
+    static constexpr int32_t cNoDifficulty = 6;
+    int32_t m_serverDifficulty = cNoDifficulty;
+    //! The player's own difficulty, from before the server's first settings of a session, put back when it ends.
+    int32_t m_previousDifficulty = cNoDifficulty;
 
     bool m_isDeathSystemEnabled = true;
 

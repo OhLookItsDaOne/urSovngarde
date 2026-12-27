@@ -12,6 +12,9 @@ collect spawn
 expect known me
 waitfor known other 40
 wait 5
+# An earlier test can leave the player at the far place itself, and then nobody leaves below.
+log DO papyrus ObjectReference MoveTo 14 4AFD9 f:-32 f:-911 f:262 b:false
+wait 20
 stay
 
 log -- a bear of this bot's
@@ -47,5 +50,9 @@ log CHECK npc notinfaction DB1
 wait 3
 log DO god off
 wait 3
+# Both games agree at the end: the bot's report against this game, for life, place and no second actor of this game's own.
+report
+wait 3
+log CHECK desync all
 log done
 stop

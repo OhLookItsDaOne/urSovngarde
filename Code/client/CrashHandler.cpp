@@ -3,6 +3,7 @@
 #include <Games/Skyrim/Watches/BoneHold.h>
 #include <Games/Skyrim/Watches/EyeBoneWatch.h>
 #include <BranchInfo.h>
+#include <BSSpinLock.h>
 #include "CrashHandler.h"
 #include <DbgHelp.h>
 #include <Windows.h>
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <exception>
 #include <map>
+#include <span>
 #include <unordered_map>
 #include <vector>
 #include <filesystem>
@@ -22,6 +24,7 @@
 #include <sstream>
 #include <strsafe.h>
 #include <Games/Memory.h>
+#include <Helpers/HandledFault.h>
 #include <Helpers/SmallDump.h>
 
 using time_point = std::chrono::system_clock::time_point;
@@ -80,6 +83,18 @@ static bool IsExecutableAddress(void* apAddress)
         return false;
 
     return (prot & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+}
+
+/**
+ * TEMPORARY (T-241): name a code address as "module+offset", or "<alloc base>+offset" for memory without a module.
+ *
+ * @param apAddress The code address; one that cannot be queried is named "<unqueryable>".
+ * @param apOut Where the name is written, always ended with a zero.
+ * @param aOutSize Size of that buffer, in bytes.
+ */
+void CrashAddress::Describe(void* apAddress, char* apOut, size_t aOutSize) // TEMPORARY (T-241)
+{
+    DescribeCodeAddress(apAddress, apOut, aOutSize); // TEMPORARY (T-241)
 }
 
 // The game image is mapped by our own loader, so Windows does not know it as a module.
@@ -423,6 +438,37 @@ void CollectCrashObjects(PEXCEPTION_POINTERS apInfo) noexcept
     }
 }
 
+// TEMPORARY (T-246): reads one value at an address, or reports that the memory is not readable.
+template <class T> bool ReadCrashValue(const ULONG64 acAddress, T& aOut) noexcept // TEMPORARY (T-246)
+{ // TEMPORARY (T-246)
+    if (acAddress < 0x10000 || !RangeIsReadable(acAddress, sizeof(T))) // TEMPORARY (T-246)
+        return false; // TEMPORARY (T-246)
+    std::memcpy(&aOut, reinterpret_cast<const void*>(acAddress), sizeof(T)); // TEMPORARY (T-246)
+    return true; // TEMPORARY (T-246)
+} // TEMPORARY (T-246)
+#ifdef SKYRIMVR // TEMPORARY (T-246)
+// TEMPORARY (T-246): names the reference the island-waking crash at +0x3AD7B1 asked for its 3D (RSI there):
+// TEMPORARY (T-246): its form id, type, flags and class (vtable), its base form, its cell and whether it has loaded data.
+void LogIslandWakeReference(const ULONG64 acRef) noexcept // TEMPORARY (T-246)
+{ // TEMPORARY (T-246)
+    ULONG64 vtable = 0, baseForm = 0, parentCell = 0, loadedState = 0; // TEMPORARY (T-246)
+    uint32_t flags = 0, formId = 0, baseId = 0, cellId = 0; // TEMPORARY (T-246)
+    uint8_t formType = 0, baseType = 0; // TEMPORARY (T-246)
+    if (!ReadCrashValue(acRef, vtable) || !ReadCrashValue(acRef + 0x10, flags) || !ReadCrashValue(acRef + 0x14, formId) || !ReadCrashValue(acRef + 0x1A, formType)) // TEMPORARY (T-246)
+    { // TEMPORARY (T-246)
+        spdlog::error("IslandWake: the reference at {:#x} is not readable", acRef); // TEMPORARY (T-246)
+        return; // TEMPORARY (T-246)
+    } // TEMPORARY (T-246)
+    ReadCrashValue(acRef + 0x40, baseForm); // TEMPORARY (T-246)
+    ReadCrashValue(acRef + 0x60, parentCell); // TEMPORARY (T-246)
+    ReadCrashValue(acRef + 0x68, loadedState); // TEMPORARY (T-246)
+    ReadCrashValue(baseForm + 0x14, baseId); // TEMPORARY (T-246)
+    ReadCrashValue(baseForm + 0x1A, baseType); // TEMPORARY (T-246)
+    ReadCrashValue(parentCell + 0x14, cellId); // TEMPORARY (T-246)
+    spdlog::error("IslandWake: the game asked reference {:X} (form type {:#x}, flags {:#x}, vtable SkyrimVR.exe+{:#x}) for its 3D and got none; base {:X} (form type {:#x}), cell {:X}, loaded data {:#x}", // TEMPORARY (T-246)
+                  formId, formType, flags, vtable - kGameImageBase, baseId, baseType, cellId, loadedState); // TEMPORARY (T-246)
+} // TEMPORARY (T-246)
+#endif // TEMPORARY (T-246)
 BOOL CALLBACK CrashDumpCallback(PVOID, const PMINIDUMP_CALLBACK_INPUT apInput, PMINIDUMP_CALLBACK_OUTPUT apOutput) noexcept
 {
     if (!apInput || !apOutput)
@@ -445,6 +491,35 @@ BOOL CALLBACK CrashDumpCallback(PVOID, const PMINIDUMP_CALLBACK_INPUT apInput, P
     return TRUE;
 }
 } // namespace
+
+/**
+ * Tell whether the code that ran into a fault catches it itself, as a plugin that guards a risky call does (HandledFault).
+ * That is no crash: a report freezes the game for seconds, and the crash logger called after it ends the game.
+ * The first ones of a session are logged.
+ *
+ * @param acFault The fault.
+ * @return True when it does, so the fault is left to it.
+ */
+static bool IsCaughtWhereItHappened(const EXCEPTION_POINTERS& acFault) noexcept
+{
+    CrashGuard::Enter();
+    const void* pCatcher = HandledFault::FindCatcher(acFault);
+    CrashGuard::Leave();
+    if (!pCatcher)
+        return false;
+
+    static std::atomic<uint32_t> s_caught{0};
+    constexpr uint32_t cMostLogged = 10;
+    if (s_caught.fetch_add(1) < cMostLogged)
+    {
+        char where[MAX_PATH + 64];
+        char catcher[MAX_PATH + 64];
+        DescribeCodeAddress(acFault.ExceptionRecord->ExceptionAddress, where, sizeof(where));
+        DescribeCodeAddress(const_cast<void*>(pCatcher), catcher, sizeof(catcher));
+        spdlog::warn("HandledFault: a fault at {} is caught by the code that ran into it, {}; no crash, the game goes on", where, catcher);
+    }
+    return true;
+}
 
 LONG WINAPI VectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
 {
@@ -475,6 +550,9 @@ LONG WINAPI VectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
             }
         }
     }
+
+    if (pExceptionInfo->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && IsCaughtWhereItHappened(*pExceptionInfo))
+        return EXCEPTION_CONTINUE_SEARCH;
 
     // One report per exception type, so a recovered access violation does not use up the one for a /GS failure.
     static int alreadyCrashedAV = 0;
@@ -520,6 +598,8 @@ LONG WINAPI VectoredExceptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
 #ifdef SKYRIMVR
             BoneHold::Report(regs, std::size(regs));
             EyeBoneWatch::Report(regs, std::size(regs));
+            if (cr.Rip == kGameImageBase + 0x3AD7B1) // TEMPORARY (T-246): the island-waking crash; names the reference it asked for its 3D
+                LogIslandWakeReference(cr.Rsi); // TEMPORARY (T-246)
 #endif
         }
 
@@ -797,6 +877,8 @@ std::atomic<int64_t> s_lastBeatMs{0};
 std::atomic<uint64_t> s_frames{0};
 std::atomic<DWORD> s_updateThreadId{0};
 std::atomic<int64_t> s_loadingScreenAtMs{0};
+//! Asks the watchdog's thread to log every thread (AskForThreads).
+std::atomic<bool> s_threadsAsked{false};
 
 int64_t NowMs() noexcept
 {
@@ -906,32 +988,60 @@ void LogThread(const char* apWhat, const DWORD aThreadId, const char* apLabel = 
     }
 }
 
+/**
+ * Copy the top of a thread's stack and where it is, suspending it only for that.
+ * Nothing is allocated or logged while it is suspended: it may hold the heap lock or the logger's.
+ *
+ * @param aThreadId The thread.
+ * @param aStack Receives the stack's words, from its top.
+ * @param aContext Receives its registers.
+ * @return How many words were copied; 0 when the thread cannot be read.
+ */
+size_t CopyStackTop(const DWORD aThreadId, const std::span<uintptr_t> aStack, CONTEXT& aContext) noexcept
+{
+    HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, aThreadId);
+    if (!hThread)
+        return 0;
+    aContext.ContextFlags = CONTEXT_CONTROL;
+    SIZE_T copied = 0;
+    if (SuspendThread(hThread) != static_cast<DWORD>(-1))
+    {
+        // Shrink the window until it reads: the stack ends somewhere above rsp.
+        if (GetThreadContext(hThread, &aContext))
+            for (SIZE_T size = aStack.size_bytes(); size >= 4096 && copied == 0; size /= 2)
+                ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(aContext.Rsp & ~static_cast<DWORD64>(7)), aStack.data(), size, &copied);
+        ResumeThread(hThread);
+    }
+    CloseHandle(hThread);
+    return copied / sizeof(uintptr_t);
+}
+
+/**
+ * Tell whether a module named by DescribeCodeAddress is Windows' own or the C runtime.
+ *
+ * @param acName The module's name, with or without an offset after it.
+ * @return True when it is.
+ */
+bool IsSystemModule(const std::string& acName) noexcept
+{
+    std::string lower(acName);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lower.rfind("ntdll", 0) == 0 || lower.rfind("kernel", 0) == 0 || lower.rfind("ucrtbase", 0) == 0 || lower.rfind("msvcp", 0) == 0 || lower.rfind("vcruntime", 0) == 0;
+}
+
 // The module a thread's own code runs in: the entry nearest the thread's start that is not the C runtime or the system.
 // Read off its stack, as LogThread does, so a thread started through ucrtbase still names its owner.
 std::string ThreadOwner(const DWORD aThreadId) noexcept
 {
-    HANDLE hThread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, aThreadId);
-    if (!hThread)
-        return "unreadable";
-
     static uintptr_t s_stack[4096];
     CONTEXT context{};
-    context.ContextFlags = CONTEXT_CONTROL;
-    SIZE_T copied = 0;
-    if (SuspendThread(hThread) != static_cast<DWORD>(-1))
-    {
-        if (GetThreadContext(hThread, &context))
-            for (SIZE_T size = sizeof(s_stack); size >= 4096 && copied == 0; size /= 2)
-                ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(context.Rsp & ~static_cast<DWORD64>(7)), s_stack, size, &copied);
-        ResumeThread(hThread);
-    }
-    CloseHandle(hThread);
-    if (copied == 0)
+    const size_t cWords = CopyStackTop(aThreadId, s_stack, context);
+    if (cWords == 0)
         return "unreadable";
 
     std::string owner = "system";
     char desc[MAX_PATH + 64];
-    for (size_t slot = 0; slot < copied / sizeof(uintptr_t); ++slot)
+    for (size_t slot = 0; slot < cWords; ++slot)
     {
         auto* pCandidate = reinterpret_cast<void*>(s_stack[slot]);
         if (!IsExecutableAddress(pCandidate))
@@ -939,9 +1049,7 @@ std::string ThreadOwner(const DWORD aThreadId) noexcept
         DescribeCodeAddress(pCandidate, desc, sizeof(desc));
         std::string module(desc);
         module = module.substr(0, module.find('+'));
-        std::string lower(module);
-        std::transform(lower.begin(), lower.end(), lower.begin(), [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (lower.rfind("ntdll", 0) != 0 && lower.rfind("kernel", 0) != 0 && lower.rfind("ucrtbase", 0) != 0 && lower.rfind("msvcp", 0) != 0 && lower.rfind("vcruntime", 0) != 0)
+        if (!IsSystemModule(module))
             owner = module;
     }
     return owner;
@@ -1088,6 +1196,85 @@ LONG NTAPI HookNtTerminateProcess(HANDLE ahProcess, LONG aStatus)
     return s_realTerminateProcess(ahProcess, aStatus);
 }
 
+/**
+ * Say where a thread is in one line: the address it runs at, then the callers on its stack that are not Windows' own.
+ *
+ * @param aThreadId The thread.
+ * @return The line; empty for a thread that runs nothing but Windows' own code or cannot be read.
+ */
+std::string WhereThreadIs(const DWORD aThreadId) noexcept
+{
+    constexpr size_t cMostCallers = 12;
+    static uintptr_t s_stack[1024];
+    CONTEXT context{};
+    const size_t cWords = CopyStackTop(aThreadId, s_stack, context);
+    char desc[MAX_PATH + 64];
+    std::string callers;
+    size_t count = 0;
+    for (size_t slot = 0; slot < cWords && count < cMostCallers; ++slot)
+    {
+        auto* pCandidate = reinterpret_cast<void*>(s_stack[slot]);
+        if (!IsExecutableAddress(pCandidate))
+            continue;
+        DescribeCodeAddress(pCandidate, desc, sizeof(desc));
+        if (IsSystemModule(desc))
+            continue;
+        callers += std::string(" < ") + desc;
+        ++count;
+    }
+    if (callers.empty())
+        return {};
+    DescribeCodeAddress(reinterpret_cast<void*>(context.Rip), desc, sizeof(desc));
+    return desc + callers;
+}
+
+/**
+ * Wait on the watchdog's thread, writing meanwhile the lines a fault leaves for it: the faulting thread waits only a second for them.
+ *
+ * @param aMs How long, in milliseconds.
+ */
+void WaitOnWatchdog(const int64_t aMs) noexcept
+{
+    const int64_t cUntil = NowMs() + aMs;
+    for (int64_t left = aMs; left > 0; left = cUntil - NowMs())
+    {
+        if (WaitForSingleObject(s_watchdogWake.load(), static_cast<DWORD>(left)) == WAIT_FAILED)
+            Sleep(static_cast<DWORD>(left));
+        LogPendingSevereExceptions();
+    }
+}
+
+/**
+ * Log where every thread is, how busy each was for a second, and how much the game read from disk meanwhile.
+ */
+void LogAllThreads() noexcept
+{
+    IO_COUNTERS ioBefore{}, ioAfter{};
+    GetProcessIoCounters(GetCurrentProcess(), &ioBefore);
+    const auto cBefore = ThreadCpuTimes();
+    WaitOnWatchdog(1000);
+    if (IsProcessExiting() || !s_loggerAlive.load(std::memory_order_acquire))
+        return;
+    const auto cAfter = ThreadCpuTimes();
+    GetProcessIoCounters(GetCurrentProcess(), &ioAfter);
+    spdlog::info("Threads: {} threads; the game read {} MB in {} reads in the last second", cAfter.size(), (ioAfter.ReadTransferCount - ioBefore.ReadTransferCount) >> 20,
+                 ioAfter.ReadOperationCount - ioBefore.ReadOperationCount);
+    for (const auto& [cId, cTime] : cAfter)
+    {
+        LogPendingSevereExceptions();
+        if (IsProcessExiting() || !s_loggerAlive.load(std::memory_order_acquire))
+            return;
+        if (cId == GetCurrentThreadId())
+            continue;
+        const std::string cWhere = WhereThreadIs(cId);
+        if (cWhere.empty())
+            continue;
+        const auto cThen = std::find_if(cBefore.begin(), cBefore.end(), [cId](const auto& acEntry) { return acEntry.first == cId; });
+        const uint64_t cUsed = cThen != cBefore.end() && cTime >= cThen->second ? cTime - cThen->second : 0;
+        spdlog::info("Threads: {} used {} ms: {}", cId, cUsed / 10000, cWhere);
+    }
+}
+
 // Where the game is while it runs slowly, read at that moment.
 // The main thread may only be waiting, so the thread that works the most in the next 100 ms is read too.
 void LogSlowFrame(const char* apLabel) noexcept
@@ -1131,6 +1318,39 @@ void LogHealth(const int64_t aSinceBeatMs) noexcept
                  cHaveMemory ? counters.WorkingSetSize / (1024 * 1024) : 0, CountThreads(), aSinceBeatMs);
 }
 
+#ifdef SKYRIMVR
+// TEMPORARY: the lock SkyrimVM::Freeze takes before a save or a load, to name its holder in a freeze.
+// It is a static of the game (VR 1.4.15).
+// The main loop takes it for each frame when its try-lock succeeds, and releases it near the frame's end.
+constexpr uintptr_t kScriptLockRva = 0x34229F8;
+
+/**
+ * Log which thread holds the lock that a save waits for before it freezes the scripts, and how many times.
+ * The lock is only read, never taken, so this cannot block on a stuck game.
+ *
+ * @param aMainThreadId The game's main thread, logged beside the holder to compare the two.
+ */
+void LogScriptLockHolder(const DWORD aMainThreadId) noexcept
+{
+    BSSpinLock lock{}; // a copy to read; never locked or unlocked
+    SIZE_T copied = 0;
+    const auto* pLock = reinterpret_cast<LPCVOID>(kGameImageBase + kScriptLockRva);
+    if (!ReadProcessMemory(GetCurrentProcess(), pLock, &lock, sizeof(lock), &copied) || copied != sizeof(lock))
+    {
+        spdlog::error("FreezeWatchdog: the script freeze lock could not be read");
+        return;
+    }
+    const uint32_t cOwner = lock.OwningThread;
+    const long cCount = lock.LockCount;
+    spdlog::error("FreezeWatchdog: the script freeze lock is held by thread {}, count {} (the main thread is {})", cOwner, cCount, aMainThreadId);
+}
+#endif
+
+/**
+ * Watch the game's frames from a thread of its own, and log where the game is when they stop or slow down.
+ *
+ * @return Never returns.
+ */
 DWORD WINAPI WatchdogMain(LPVOID) noexcept
 {
     int64_t nextHealthMs = NowMs() + 30000;
@@ -1145,6 +1365,8 @@ DWORD WINAPI WatchdogMain(LPVOID) noexcept
         // While the game exits only the lines above are written.
         if (IsProcessExiting() || !s_loggerAlive.load(std::memory_order_acquire))
             continue;
+        if (s_threadsAsked.exchange(false))
+            LogAllThreads();
         const int64_t cBeat = s_lastBeatMs.load(std::memory_order_relaxed);
         if (!cBeat)
             continue; // the game has not run a frame of ours yet
@@ -1223,12 +1445,16 @@ DWORD WINAPI WatchdogMain(LPVOID) noexcept
         const DWORD cUpdate = s_updateThreadId.load(std::memory_order_relaxed);
         if (cUpdate != cMain)
             LogThread("thread that last ran our update", cUpdate);
+#ifdef SKYRIMVR
+        LogScriptLockHolder(cMain);
+#endif
 
         // Every thread's stack, once per stall: a main thread waiting says nothing about what it waits for.
-        // One file, overwritten by the next freeze, so freezes never fill the folder.
+        // The newest is freeze.small.dmp; a few earlier ones are kept under their own time, so freezes never fill the folder.
         if (reportsForBeat == 1)
         {
             const auto cPath = TiltedPhoques::GetPath() / "logs" / "freeze.small.dmp";
+            SmallDump::KeepEarlierFreeze(cPath);
             DWORD error = 0;
             // No size target: past it only the writing thread's stack is kept, and that is this watchdog's.
             if (const uint64_t cSize = SmallDump::Write(cPath, nullptr, nullptr, error, nullptr, UINT64_MAX))
@@ -1244,6 +1470,15 @@ DWORD WINAPI WatchdogMain(LPVOID) noexcept
 void NoteLoadingScreen() noexcept
 {
     s_loadingScreenAtMs.store(NowMs(), std::memory_order_relaxed);
+}
+
+/**
+ * Have the watchdog's thread log where every thread is, how busy each was for a second, and how much the game read from disk meanwhile.
+ * Returns at once; the game runs on, each thread held only while the top of its stack is copied.
+ */
+void AskForThreads() noexcept
+{
+    s_threadsAsked.store(true);
 }
 
 void Beat() noexcept
